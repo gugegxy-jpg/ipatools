@@ -80,7 +80,9 @@ typedef void (*SXHIDSetMatchingFn)(CFTypeRef, CFDictionaryRef);
 typedef CFArrayRef (*SXHIDCopyServicesFn)(CFTypeRef);
 typedef CFTypeRef (*SXHIDCopyPropertyFn)(CFTypeRef, CFStringRef);
 typedef CFTypeRef (*SXHIDCopyEventFn)(CFTypeRef, int64_t, int32_t, int64_t);
-typedef float (*SXHIDGetFloatFn)(CFTypeRef, uint32_t);
+// 注意：实际签名是 double（Chromium/IOKit 私有头均为 double），不是 float。
+// 用 float 接收会在 ARM64 上只读到 d0 的低 32 位，温度值会变成 0 被过滤掉。
+typedef double (*SXHIDGetFloatFn)(CFTypeRef, int32_t);
 
 @interface SoloXHIDTemperature : NSObject
 - (float)readTemperature;
@@ -172,15 +174,15 @@ typedef float (*SXHIDGetFloatFn)(CFTypeRef, uint32_t);
     static NSInteger tick = 0;
     if (++tick % 10 == 0) [self rescan];
 
-    float soc = -1, battery = -1, any = -1;
+    double soc = -1, battery = -1, any = -1;
     for (NSValue *v in _tempServices) {
         CFTypeRef svc = (CFTypeRef)v.pointerValue;
         if (!svc) continue;
         CFTypeRef ev = _copyEvent(svc, 15, 0, 0);   // kIOHIDEventTypeTemperature
         if (!ev) continue;
-        float value = _getFloat(ev, (15u << 16));
+        double value = _getFloat(ev, (15 << 16));
         CFRelease(ev);
-        if (!isfinite(value) || value <= 0 || value > 150) continue;
+        if (!isfinite(value) || value <= 0 || value > 200) continue;
 
         if (any < 0) any = value;
         NSString *name = [self nameOfService:svc];
@@ -194,9 +196,9 @@ typedef float (*SXHIDGetFloatFn)(CFTypeRef, uint32_t);
             if (battery < 0) battery = value;
         }
     }
-    if (soc > 0) return soc;
-    if (battery > 0) return battery;
-    return any;
+    if (soc > 0) return (float)soc;
+    if (battery > 0) return (float)battery;
+    return (float)any;
 }
 @end
 
