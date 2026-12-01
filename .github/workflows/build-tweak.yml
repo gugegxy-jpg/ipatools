@@ -37,7 +37,9 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-14
+    # macOS 14 镜像已于 2026-11-02 退役（任务会被直接取消并报
+    # "The configuration 'macos-14-arm64-us-default' is not supported"）
+    runs-on: macos-15
     # openconnect/openssl 交叉编译 10~20 分钟，排队也算进来，90 分钟封顶
     timeout-minutes: 90
     steps:
