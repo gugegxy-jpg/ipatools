@@ -17,6 +17,7 @@
 #import <net/if.h>
 #import <net/if_dl.h>
 #import <dlfcn.h>
+#import <math.h>
 
 #pragma mark - 配置键（与悬浮窗写入的 NSUserDefaults 键一致）
 
@@ -67,6 +68,137 @@ static NSString *const kSoloXChartJS =
 @"var last=valid[valid.length-1];ctx.fillStyle=s.c;ctx.font='12px sans-serif';"
 @"ctx.fillText(s.l+'：'+last.toFixed(max>100?0:1)+s.u,padL,padT+12);}"
 @"specs.forEach(draw);";
+
+#pragma mark - 温度传感器（IOHIDEventSystemClient，iOS 17+ 沙盒内仍可读）
+
+// IOPMPowerSource 的 Temperature 从 iOS 10 起对沙盒 App 封印，必须走 HID 供应商传感器：
+// PrimaryUsagePage 0xff00 / PrimaryUsage 5 = 温度（℃）；传感器名按机型不同，
+// 优先取 SoC die（tdie*），其次电池/电量计（battery/gauge/cell），最后任意有效值。
+// 注意：iOS 沙盒进程只能创建一个 HID client，第二个起全部读 NaN —— 所以做成单例复用。
+typedef CFTypeRef (*SXHIDCreateFn)(CFAllocatorRef);
+typedef void (*SXHIDSetMatchingFn)(CFTypeRef, CFDictionaryRef);
+typedef CFArrayRef (*SXHIDCopyServicesFn)(CFTypeRef);
+typedef CFTypeRef (*SXHIDCopyPropertyFn)(CFTypeRef, CFStringRef);
+typedef CFTypeRef (*SXHIDCopyEventFn)(CFTypeRef, int64_t, int32_t, int64_t);
+typedef float (*SXHIDGetFloatFn)(CFTypeRef, uint32_t);
+
+@interface SoloXHIDTemperature : NSObject
+- (float)readTemperature;
+@end
+
+@implementation SoloXHIDTemperature {
+    void *_io;
+    CFTypeRef _client;
+    SXHIDSetMatchingFn _setMatching;
+    SXHIDCopyServicesFn _copyServices;
+    SXHIDCopyPropertyFn _copyProperty;
+    SXHIDCopyEventFn _copyEvent;
+    SXHIDGetFloatFn _getFloat;
+    NSArray<NSValue *> *_tempServices;
+}
+
++ (instancetype)shared {
+    static SoloXHIDTemperature *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [[self alloc] init]; });
+    return s;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (!self) return nil;
+    _io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    if (!_io) return self;
+
+    SXHIDCreateFn create = (SXHIDCreateFn)dlsym(_io, "IOHIDEventSystemClientCreate");
+    _setMatching  = (SXHIDSetMatchingFn)dlsym(_io, "IOHIDEventSystemClientSetMatching");
+    _copyServices = (SXHIDCopyServicesFn)dlsym(_io, "IOHIDEventSystemClientCopyServices");
+    _copyProperty = (SXHIDCopyPropertyFn)dlsym(_io, "IOHIDServiceClientCopyProperty");
+    _copyEvent    = (SXHIDCopyEventFn)dlsym(_io, "IOHIDServiceClientCopyEvent");
+    _getFloat     = (SXHIDGetFloatFn)dlsym(_io, "IOHIDEventGetFloatValue");
+    if (create && _setMatching && _copyServices && _copyProperty && _copyEvent && _getFloat) {
+        _client = create(kCFAllocatorDefault);   // Create 返回 +1，dealloc 里 CFRelease
+    }
+    if (!_client) return self;
+
+    NSDictionary *match = @{@"PrimaryUsagePage": @(0xff00), @"PrimaryUsage": @(5)};
+    _setMatching(_client, (__bridge CFDictionaryRef)match);
+    [self rescan];
+    return self;
+}
+
+- (void)dealloc {
+    [self releaseServices];
+    if (_client) CFRelease(_client);
+    if (_io) dlclose(_io);
+}
+
+- (void)releaseServices {
+    for (NSValue *v in _tempServices) {
+        CFTypeRef svc = (CFTypeRef)v.pointerValue;
+        if (svc) CFRelease(svc);
+    }
+    _tempServices = nil;
+}
+
+// 传感器集合会变（插拔充电器），每 10 次采样重扫一次即可，无需每秒枚举
+- (void)rescan {
+    [self releaseServices];
+    NSMutableArray<NSValue *> *found = [NSMutableArray array];
+    CFArrayRef services = _copyServices(_client);
+    if (services) {
+        for (CFIndex i = 0, n = CFArrayGetCount(services); i < n; i++) {
+            CFTypeRef svc = CFArrayGetValueAtIndex(services, i);
+            CFRetain(svc);
+            [found addObject:[NSValue valueWithPointer:svc]];
+        }
+        CFRelease(services);
+    }
+    _tempServices = found;
+}
+
+- (NSString *)nameOfService:(CFTypeRef)svc {
+    CFTypeRef p = _copyProperty(svc, CFSTR("Product"));
+    if (!p) p = _copyProperty(svc, CFSTR("Name"));
+    if (!p) return nil;
+    NSString *name = nil;
+    if (CFGetTypeID(p) == CFStringGetTypeID()) name = (__bridge_transfer NSString *)p;
+    else CFRelease(p);
+    return name;
+}
+
+- (float)readTemperature {
+    if (!_client) return -1;
+    static NSInteger tick = 0;
+    if (++tick % 10 == 0) [self rescan];
+
+    float soc = -1, battery = -1, any = -1;
+    for (NSValue *v in _tempServices) {
+        CFTypeRef svc = (CFTypeRef)v.pointerValue;
+        if (!svc) continue;
+        CFTypeRef ev = _copyEvent(svc, 15, 0, 0);   // kIOHIDEventTypeTemperature
+        if (!ev) continue;
+        float value = _getFloat(ev, (15u << 16));
+        CFRelease(ev);
+        if (!isfinite(value) || value <= 0 || value > 150) continue;
+
+        if (any < 0) any = value;
+        NSString *name = [self nameOfService:svc];
+        NSString *low = [name lowercaseString];
+        if ([low rangeOfString:@"tdie"].location != NSNotFound ||
+            [low rangeOfString:@"die"].location != NSNotFound) {
+            if (soc < 0) soc = value;
+        } else if ([low rangeOfString:@"battery"].location != NSNotFound ||
+                   [low rangeOfString:@"gauge"].location != NSNotFound ||
+                   [low rangeOfString:@"cell"].location != NSNotFound) {
+            if (battery < 0) battery = value;
+        }
+    }
+    if (soc > 0) return soc;
+    if (battery > 0) return battery;
+    return any;
+}
+@end
 
 @interface SoloXMonitor : NSObject
 + (void)loadPlugin;
@@ -506,8 +638,15 @@ static NSString *const kSoloXChartJS =
     if (_showNET)  _net.text  = [NSString stringWithFormat:@"NET %@", [self fmtBytes:net]];
     if (_showFPS)  _fps.text  = [NSString stringWithFormat:@"FPS %.0f", _fpsValue];
     if (_showBAT)  _bat.text  = [NSString stringWithFormat:@"BAT %.0f%%", bat];
-    if (_showTEMP) _temp.text = [NSString stringWithFormat:@"TEMP %@℃",
-                                 temp >= 0 ? [NSNumber numberWithInt:(int)(temp + 0.5)] : @"--"];
+    if (_showTEMP) {
+        if (temp >= 0) {
+            _temp.text = [NSString stringWithFormat:@"TEMP %d℃", (int)(temp + 0.5)];
+        } else {
+            // 极老机型/系统读不到数值时，至少用公开的热状态代替 "--"
+            NSString *state = [self thermalStateText];
+            _temp.text = state ? [NSString stringWithFormat:@"TEMP %@", state] : @"TEMP --";
+        }
+    }
 
     // 记录当次运行采样（每秒一条，封顶 3600 = 1 小时，超出丢弃最旧）
     if (!_tsFormatter) {
@@ -613,14 +752,14 @@ static NSString *const kSoloXChartJS =
     return dev.batteryLevel * 100.0f;
 }
 
-// 温度：通过 IOKit 读电源/电池/PMU 的 Temperature（私有属性，非越狱可用）。
-// iOS 13+ 用 IOMainPort 取代 IOMasterPort（iOS 17+ 后 IOMasterPort 符号被移除），两个都试。
-// 多个服务名 / 键名兜底，应对不同机型与 iOS 版本；部分来源单位是 0.1℃，
-// 读数 > 150℃ 视为该单位并 ÷10。读不到回退 -1（界面显示 --）。
+// 温度：先试老路径 IOPMPowerSource 的 Temperature（iOS 9 及以前有效），
+// 读不到再走 IOHIDEventSystemClient 供应商传感器（iOS 17+ 沙盒内唯一可用通道）。
+// IOMainPort / IOMasterPort 两个符号都试；部分来源单位是 0.1℃，>150 则 ÷10。
+// 两条路都读不到才回退 -1（界面改显示系统热状态）。
 - (float)sampleTemperature {
     float temp = -1;
     void *io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
-    if (!io) return -1;
+    if (!io) return [[SoloXHIDTemperature shared] readTemperature];
     typedef void *(*MachPortPtr)(mach_port_t, void *);
     typedef void *(*MatchPtr)(const char *);
     typedef void *(*GetPtr)(void *, void *);
@@ -668,7 +807,21 @@ static NSString *const kSoloXChartJS =
         }
     }
     dlclose(io);
-    return temp;
+    if (temp > 0) return temp;
+    return [[SoloXHIDTemperature shared] readTemperature];
+}
+
+// 读不到数值时的兜底文案：公开 API，只有 4 档，不是摄氏度
+- (NSString *)thermalStateText {
+    if (@available(iOS 11.0, *)) {
+        switch ([NSProcessInfo processInfo].thermalState) {
+            case NSProcessInfoThermalStateFair:     return @"偏热";
+            case NSProcessInfoThermalStateSerious:  return @"限频";
+            case NSProcessInfoThermalStateCritical: return @"过热";
+            case NSProcessInfoThermalStateNominal:  return @"正常";
+        }
+    }
+    return nil;
 }
 
 @end
