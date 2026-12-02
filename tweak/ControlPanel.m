@@ -1059,14 +1059,34 @@ static UIWindowScene *IPATCpActiveWindowScene(BOOL requireActive) {
     }
     if (!previousKey) previousKey = [UIApplication sharedApplication].keyWindow;
 
-    // 临时窗口：普通 Alert 层级（UIMenuController 在其之上，长按气泡不会被盖）
-    UIWindow *inputWindow = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    // 临时窗口必须关联当前 foreground scene，否则 iOS 13+ 上 makeKeyAndVisible
+    // 不会真正生效 —— 键盘弹不出来、UIMenuController 层级也乱。这正是上一版没修好的原因。
+    UIWindowScene *scene = nil;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]] &&
+                s.activationState == UISceneActivationStateForegroundActive) {
+                scene = (UIWindowScene *)s;
+                break;
+            }
+        }
+    }
+    UIWindow *inputWindow = nil;
+    if (@available(iOS 13.0, *)) {
+        if (scene) inputWindow = [[UIWindow alloc] initWithWindowScene:scene];
+    }
+    if (!inputWindow) {
+        inputWindow = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    }
+    // 比面板(Alert+100)低一级：既盖住游戏，又让 UIMenuController(Alert+1) 能显示在上面
     inputWindow.windowLevel = UIWindowLevelAlert;
     inputWindow.backgroundColor = [UIColor clearColor];
     UIViewController *host = [[UIViewController alloc] init];
     host.view.backgroundColor = [UIColor clearColor];
     inputWindow.rootViewController = host;
     [inputWindow makeKeyAndVisible];
+    IPATCpLog(@"文本输入临时窗口: scene=%@ key=%d level=%.0f",
+              scene ? @"有" : @"无", inputWindow.isKeyWindow, inputWindow.windowLevel);
 
     __weak typeof(self) weakSelf = self;
     __weak UIWindow *weakInput = inputWindow;
@@ -1111,8 +1131,18 @@ static UIWindowScene *IPATCpActiveWindowScene(BOOL requireActive) {
 
     self.inputWindow = inputWindow;
     [host presentViewController:alert animated:YES completion:^{
-        // 动画结束后再抢焦点，确保键盘弹出（present 时抢会被系统忽略）
-        [[alert.textFields firstObject] becomeFirstResponder];
+        UITextField *tf = alert.textFields.firstObject;
+        [tf becomeFirstResponder];
+        IPATCpLog(@"输入框 present 完成: keyWindow=%d firstResponder=%d",
+                  inputWindow.isKeyWindow, tf.isFirstResponder);
+        // 游戏刚从后台回来 / 转屏动画未结束时，第一次抢焦点可能被系统吞掉，补一次
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!tf.isFirstResponder) {
+                [tf becomeFirstResponder];
+                IPATCpLog(@"输入框补抢焦点: firstResponder=%d", tf.isFirstResponder);
+            }
+        });
     }];
 }
 
