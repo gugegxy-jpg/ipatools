@@ -531,7 +531,9 @@ class IpatoolGui:
         box.columnconfigure(1, weight=1)
 
         ttk.Label(box, text="输入").grid(row=0, column=0, sticky="w", padx=(0, 6))
-        ttk.Entry(box, textvariable=self.v_input).grid(row=0, column=1, sticky="ew")
+        self.ent_input = ttk.Entry(box, textvariable=self.v_input)
+        self.ent_input.grid(row=0, column=1, sticky="ew")
+        self.ent_input._drop_role = "input"
         ttk.Button(box, text="打开…", width=8, command=self._pick_input).grid(row=0, column=2, padx=6)
 
         ttk.Label(box, text="输出").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=(6, 0))
@@ -589,6 +591,8 @@ class IpatoolGui:
                                                wintypes.LPWSTR, wintypes.UINT]
             shell32.DragQueryFileW.restype = wintypes.UINT
             shell32.DragFinish.argtypes = [wintypes.HANDLE]
+            shell32.DragQueryPoint.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.POINT)]
+            shell32.DragQueryPoint.restype = wintypes.BOOL
             user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND,
                                                wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
             user32.CallWindowProcW.restype = LRESULT
@@ -598,9 +602,12 @@ class IpatoolGui:
             def wndproc(h, msg, wp, lp):
                 if msg == WM_DROPFILES:
                     hdrop = wintypes.HANDLE(wp)
+                    # 落点坐标（屏幕坐标），用来判断拖到哪个输入框/列表上
+                    pt = wintypes.POINT()
+                    shell32.DragQueryPoint(hdrop, ctypes.byref(pt))
                     count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
                     paths = []
-                    for i in range(min(count, 8)):
+                    for i in range(min(count, 16)):
                         buf = ctypes.create_unicode_buffer(32768)
                         n = shell32.DragQueryFileW(hdrop, i, buf, len(buf))
                         if n:
@@ -608,7 +615,8 @@ class IpatoolGui:
                     shell32.DragFinish(hdrop)
                     if paths:
                         # 回调在 Windows 消息线程里，切回 Tk 主线程再改控件
-                        self.root.after(0, lambda p=paths: self._on_files_dropped(p))
+                        self.root.after(0, lambda p=paths, x=pt.x, y=pt.y:
+                                        self._on_files_dropped(p, x, y))
                     return 0
                 return user32.CallWindowProcW(old_proc, h, msg, wp, lp)
 
@@ -622,26 +630,60 @@ class IpatoolGui:
             # 拖放不可用时保持原样，手动「打开…」仍然可用
             self._drop_wndproc_ref = None
 
-    def _on_files_dropped(self, paths: list[str]) -> None:
-        """拖入文件：优先 .ipa，其次含 Payload 的目录；其它类型忽略并提示。"""
-        picked = ""
-        for p in paths:
-            if not p:
-                continue
-            if os.path.isdir(p):
-                if os.path.isdir(os.path.join(p, "Payload")):
-                    picked = p
-                    break
-                continue
-            if p.lower().endswith(".ipa"):
-                picked = p
-                break
+    def _drop_role_at(self, x: int, y: int) -> str:
+        """根据屏幕坐标找出拖到了哪个控件（向上找带 _drop_role 的祖先）。"""
+        try:
+            w = self.root.winfo_containing(x, y)
+            while w is not None:
+                role = getattr(w, "_drop_role", None)
+                if role:
+                    return role
+                w = w.master
+        except Exception:
+            pass
+        return ""
+
+    def _on_files_dropped(self, paths: list[str], x: int = 0, y: int = 0) -> None:
+        """按落点 + 文件类型分发：
+        - dylib 列表上 / .dylib 文件 -> 加入要注入的 dylib 列表
+        - 安装包栏上 -> 填入「安装到设备」的安装包
+        - 其它位置 / .ipa -> 填入「输入」栏（原行为）
+        """
+        paths = [p for p in paths if p]
+        if not paths:
+            return
+        role = self._drop_role_at(x, y) if (x or y) else ""
+        dylibs = [p for p in paths if p.lower().endswith(".dylib")]
+        ipas = [p for p in paths if p.lower().endswith(".ipa")]
+        dirs = [p for p in paths if os.path.isdir(p) and
+                os.path.isdir(os.path.join(p, "Payload"))]
+
+        # dylib：落到列表上，或拖进来的全是 dylib
+        if dylibs and (role == "dylibs" or not (ipas or dirs)):
+            added = 0
+            for p in dylibs:
+                if p not in self.custom_dylibs:
+                    self.custom_dylibs.append(p)
+                    self.list_dylibs.insert("end", p)
+                    added += 1
+            self._append(f"[拖入 dylib] {added} 个\n")
+            self._set_status(f"已加入 {added} 个 dylib" if added else "dylib 已在列表中")
+            return
+        if role == "dylibs" and not (ipas or dirs):
+            self._set_status("拖到 dylib 列表的必须是 .dylib 文件")
+            return
+
+        picked = (ipas or dirs or [None])[0]
         if not picked:
-            self._set_status("拖入的文件不是 IPA / 含 Payload 的目录")
+            self._set_status("拖入的文件不是 IPA / dylib / 含 Payload 的目录")
             return
         self._append(f"[拖入] {picked}\n")
-        self._set_input_path(picked)
-        self._set_status(f"已拖入：{os.path.basename(picked)}")
+        if role == "install":
+            self.v_install_ipa.set(picked)
+            self._set_status(f"安装包：{os.path.basename(picked)}")
+        else:
+            self._set_input_path(picked)
+            self._set_status(f"已拖入：{os.path.basename(picked)}")
 
     def _sync_inplace(self) -> None:
         self.ent_output.configure(state="disabled" if self.v_inplace.get() else "normal")
@@ -943,6 +985,7 @@ class IpatoolGui:
             selectbackground=ACCENT_SOFT, selectforeground=TEXT,
         )
         self.list_dylibs.grid(row=0, column=0, sticky="ew")
+        self.list_dylibs._drop_role = "dylibs"   # 拖放落点识别：dylib 列表
         bar_y = ttk.Scrollbar(wrap, orient="vertical", command=self.list_dylibs.yview)
         bar_y.grid(row=0, column=1, sticky="ns", padx=(2, 0))
         self.list_dylibs.configure(yscrollcommand=self._fade_scrollbar(bar_y))
@@ -1026,8 +1069,9 @@ class IpatoolGui:
         box = self._group(page, "安装到设备", row)
         # 装哪个包：留空 = 自动用「输出」（就地覆盖时用「输入」），也可以自己挑一个
         ttk.Label(box, text="安装包").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
-        ttk.Entry(box, textvariable=self.v_install_ipa).grid(
-            row=0, column=1, columnspan=2, sticky="ew", pady=3)
+        self.ent_install = ttk.Entry(box, textvariable=self.v_install_ipa)
+        self.ent_install.grid(row=0, column=1, columnspan=2, sticky="ew", pady=3)
+        self.ent_install._drop_role = "install"   # 拖放落点识别：安装包栏
         ipabtns = ttk.Frame(box)
         ipabtns.grid(row=0, column=3, sticky="w", padx=(10, 0))
         ttk.Button(ipabtns, text="选择…", width=8, command=self._pick_install_ipa).pack(side="left")
