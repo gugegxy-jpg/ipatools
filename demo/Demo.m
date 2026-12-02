@@ -10,6 +10,10 @@
 //
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -102,6 +106,45 @@ static NSString *LogTail(NSUInteger n) {
     return out.length ? out : @"  （暂无日志）";
 }
 
+/// 主动产生一次 socket 收发，用来验证 ProtoX 的 interpose hook 是否真的生效。
+/// 不发外网请求：连本机 TCP 端口，连不上也会走 send（hook 照抓）。
+static void IPATNetProbe(void) {
+    const char *payload = "IPAT-PROTOX-PROBE-hello";
+    // TCP：连 127.0.0.1:9（discard），绝大多数手机上没服务，connect 失败也能验证 send 路径
+    int tcp = socket(AF_INET, SOCK_STREAM, 0);
+    if (tcp >= 0) {
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(9);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (connect(tcp, (const struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            send(tcp, payload, strlen(payload), 0);
+        } else {
+            // 连不上也直接 send 一次：iOS 上 send 到未连接的 socket 会失败，
+            // 但 hook 是在 syscall 之前记录的，照样能抓到
+            send(tcp, payload, strlen(payload), 0);
+        }
+        close(tcp);
+        IPATLog(@"网络自测: TCP send 已调用");
+    } else {
+        IPATLog(@"网络自测: TCP socket 创建失败");
+    }
+    // UDP：不需要连接，sendto 一定走 syscall
+    int udp = socket(AF_INET, SOCK_DGRAM, 0);
+    if (udp >= 0) {
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(9);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        ssize_t r = sendto(udp, payload, strlen(payload), 0,
+                           (const struct sockaddr *)&addr, sizeof(addr));
+        IPATLog([NSString stringWithFormat:@"网络自测: UDP sendto -> %zd", r]);
+        close(udp);
+    }
+}
+
 static void Refresh(void) {
     NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
     id modes = info[@"UIBackgroundModes"];
@@ -115,7 +158,8 @@ static void Refresh(void) {
 
     [t appendFormat:@"【2】注入写入的配置\n  IPAToolFiles : %@\n", info[@"IPAToolFiles"] ?: @"（无）"];
     [t appendFormat:@"  IPAToolControl: %@\n", info[@"IPAToolControl"] ?: @"（无）"];
-    [t appendFormat:@"  UIBackgroundModes: %@\n\n", bg];
+    [t appendFormat:@"  UIBackgroundModes: %@\n", bg];
+    [t appendFormat:@"  ProtoX 开关   : %@\n\n", info[@"IPAToolPanelProtoXEnabled"] ?: @"（无，默认关）"];
 
     [t appendString:@"【3】运行状态\n"];
     [t appendFormat:@"  当前状态      : %@\n", AppStateName()];
@@ -168,8 +212,11 @@ static void Refresh(void) {
     [copyLogBtn setTitle:@"复制日志" forState:UIControlStateNormal];
     [copyLogBtn addTarget:self action:@selector(copyLog) forControlEvents:UIControlEventTouchUpInside];
 
+    UIButton *netBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [netBtn setTitle:@"网络自测" forState:UIControlStateNormal];
+    [netBtn addTarget:self action:@selector(netProbe) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[writeBtn, copyLogBtn, clearBtn]];
+    UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[writeBtn, netBtn, copyLogBtn, clearBtn]];
     bar.axis = UILayoutConstraintAxisHorizontal;
     bar.distribution = UIStackViewDistributionFillEqually;
 
@@ -199,6 +246,11 @@ static void Refresh(void) {
     [body writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&err];
     IPATLog(err ? [NSString stringWithFormat:@"写入失败: %@", err.localizedDescription]
                 : [NSString stringWithFormat:@"已写入 %@", path.lastPathComponent]);
+    Refresh();
+}
+
+- (void)netProbe {
+    IPATNetProbe();
     Refresh();
 }
 
