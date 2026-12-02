@@ -302,6 +302,7 @@ class IpatoolGui:
         self._make_vars()
         self._restore_gh_config()
         self._build_inputs()
+        self._setup_file_drop()
         self._build_tabs()
         self._build_bottom()
 
@@ -530,7 +531,8 @@ class IpatoolGui:
 
         hint = ttk.Label(
             box,
-            text="输入支持 .ipa 或含 Payload 的目录。选中后自动读取包内信息"
+            text="输入支持 .ipa 或含 Payload 的目录：可直接从资源管理器拖进窗口，"
+                 "也可点「打开…」。选中后自动读取包内信息"
                  "（直接读 zip 内的 Info.plist，不解包整包，大包也秒开）；"
                  "也可在「IPA 信息」页点「读取信息」手动读。",
             style="Muted.TLabel", justify="left", wraplength=940,
@@ -543,6 +545,103 @@ class IpatoolGui:
 
         self.msg_io = ttk.Label(box, text="", foreground=DANGER)
         self.msg_io.grid(row=3, column=2, sticky="w")
+
+    def _setup_file_drop(self) -> None:
+        """Windows：让窗口接受资源管理器拖入的 IPA / 解包目录，自动填进「输入」栏。
+
+        用 shell32.DragAcceptFiles + 子类化 WndProc 捕获 WM_DROPFILES，
+        不依赖 tkinterdnd2 等第三方库。任何异常都静默降级（pythonw 没有 stderr，
+        不能在启动路径上抛异常）；拖放只是便捷功能，不影响手动「打开…」。
+        """
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            shell32 = ctypes.windll.shell32
+            hwnd = int(self.root.frame(), 16) if self.root.frame() else 0
+            if not hwnd:
+                return
+
+            # wintypes 没有 LRESULT；用指针宽度的有符号整数（x64=LONG_PTR）
+            LRESULT = ctypes.c_ssize_t
+            WNDPROC = ctypes.WINFUNCTYPE(
+                LRESULT, wintypes.HWND, wintypes.UINT,
+                wintypes.WPARAM, wintypes.LPARAM)
+            GWLP_WNDPROC = -4
+            WM_DROPFILES = 0x0233
+
+            is64 = ctypes.sizeof(ctypes.c_void_p) == 8
+            get_ptr = user32.GetWindowLongPtrW if is64 else user32.GetWindowLongW
+            set_ptr = user32.SetWindowLongPtrW if is64 else user32.SetWindowLongW
+            get_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+            get_ptr.restype = ctypes.c_void_p
+            set_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+            set_ptr.restype = ctypes.c_void_p
+            old_proc = get_ptr(hwnd, GWLP_WNDPROC)
+            if not old_proc:
+                return
+
+            shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+            shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT,
+                                               wintypes.LPWSTR, wintypes.UINT]
+            shell32.DragQueryFileW.restype = wintypes.UINT
+            shell32.DragFinish.argtypes = [wintypes.HANDLE]
+            user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND,
+                                               wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.CallWindowProcW.restype = LRESULT
+
+            self._drop_wndproc_ref = None  # 保住回调引用，防止被 GC 后崩溃
+
+            def wndproc(h, msg, wp, lp):
+                if msg == WM_DROPFILES:
+                    hdrop = wintypes.HANDLE(wp)
+                    count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                    paths = []
+                    for i in range(min(count, 8)):
+                        buf = ctypes.create_unicode_buffer(32768)
+                        n = shell32.DragQueryFileW(hdrop, i, buf, len(buf))
+                        if n:
+                            paths.append(buf.value)
+                    shell32.DragFinish(hdrop)
+                    if paths:
+                        # 回调在 Windows 消息线程里，切回 Tk 主线程再改控件
+                        self.root.after(0, lambda p=paths: self._on_files_dropped(p))
+                    return 0
+                return user32.CallWindowProcW(old_proc, h, msg, wp, lp)
+
+            proc = WNDPROC(wndproc)
+            self._drop_wndproc_ref = proc
+            self._drop_old_wndproc = old_proc
+            self._drop_hwnd = hwnd
+            shell32.DragAcceptFiles(wintypes.HWND(hwnd), True)
+            set_ptr(hwnd, GWLP_WNDPROC, proc)
+        except Exception:
+            # 拖放不可用时保持原样，手动「打开…」仍然可用
+            self._drop_wndproc_ref = None
+
+    def _on_files_dropped(self, paths: list[str]) -> None:
+        """拖入文件：优先 .ipa，其次含 Payload 的目录；其它类型忽略并提示。"""
+        picked = ""
+        for p in paths:
+            if not p:
+                continue
+            if os.path.isdir(p):
+                if os.path.isdir(os.path.join(p, "Payload")):
+                    picked = p
+                    break
+                continue
+            if p.lower().endswith(".ipa"):
+                picked = p
+                break
+        if not picked:
+            self._set_status("拖入的文件不是 IPA / 含 Payload 的目录")
+            return
+        self._append(f"[拖入] {picked}\n")
+        self._set_input_path(picked)
+        self._set_status(f"已拖入：{os.path.basename(picked)}")
 
     def _sync_inplace(self) -> None:
         self.ent_output.configure(state="disabled" if self.v_inplace.get() else "normal")
