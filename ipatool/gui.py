@@ -35,11 +35,13 @@ if __package__ in (None, ""):  # 直接运行本文件：python ipatool/gui.py
     from ipatool import cloud_build as cloud_mod
     from ipatool import device as device_mod
     from ipatool import signer
+    from ipatool import updateserver as updateserver_mod
 else:
     from . import cli as cli_mod
     from . import cloud_build as cloud_mod
     from . import device as device_mod
     from . import signer
+    from . import updateserver as updateserver_mod
 
 OPT_DEFAULT = "(默认)"
 PASSWORD_MASK = "********"
@@ -480,6 +482,14 @@ class IpatoolGui:
         self._export_auto_branch = ""
         self.export_branch_cb = None
         self.v_dylib_path = tk.StringVar()
+
+        # —— ProtoX 脚本更新服务 ——
+        self.v_update_script = tk.StringVar()
+        self.v_update_port = tk.StringVar(value="8765")
+        self.v_update_url = tk.StringVar(value="http://192.168.1.100:8765")
+        self._update_server: updateserver_mod.UpdateServer | None = None
+        self._update_ips = tk.StringVar(value="")
+        self.v_update_version = tk.StringVar(value="未启动")
         self.v_ipa_path = tk.StringVar()
         # 页面内部状态（下拉选项 / 最近运行等）
         self._repo_full: dict[str, str] = {}
@@ -528,16 +538,6 @@ class IpatoolGui:
         self.ent_output = ttk.Entry(box, textvariable=self.v_output)
         self.ent_output.grid(row=1, column=1, sticky="ew", pady=(6, 0))
         ttk.Button(box, text="另存为…", width=8, command=self._pick_output).grid(row=1, column=2, padx=6, pady=(6, 0))
-
-        hint = ttk.Label(
-            box,
-            text="输入支持 .ipa 或含 Payload 的目录：可直接从资源管理器拖进窗口，"
-                 "也可点「打开…」。选中后自动读取包内信息"
-                 "（直接读 zip 内的 Info.plist，不解包整包，大包也秒开）；"
-                 "也可在「IPA 信息」页点「读取信息」手动读。",
-            style="Muted.TLabel", justify="left", wraplength=940,
-        )
-        hint.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         self._check(box, "直接覆盖输入文件（--in-place）", self.v_inplace,
                     command=self._sync_inplace).grid(
@@ -709,6 +709,7 @@ class IpatoolGui:
         self.codemagic_page = self._build_codemagic_tab()
         self.compile_page = self._build_compile_tab()
         self.export_page = self._build_export_tab()
+        self.update_page = self._build_update_tab()
 
         self._add_tab("pack", "  改 ID · 注入 · 签名  ", self.pack_page)
         self._add_tab("info", "  IPA信息  ", self.info_page)
@@ -716,6 +717,7 @@ class IpatoolGui:
         self._add_tab("codemagic", "  Codemagic 构建  ", self.codemagic_page)
         self._add_tab("compile", "  编译打包  ", self.compile_page)
         self._add_tab("export", "  GitHub 导出  ", self.export_page)
+        self._add_tab("update", "  更新服务  ", self.update_page)
 
         # 页签栏底下的分隔线，铺满整行
         sep = tk.Frame(self.tabbar, bg=BORDER, height=1)
@@ -2933,6 +2935,86 @@ class IpatoolGui:
                  "默认复用「GitHub 导入」页填的 Token。",
         ).grid(row=4, column=1, columnspan=3, sticky="w", pady=(10, 0))
         return outer
+
+    # ---- ProtoX 脚本更新服务 -------------------------------------------- #
+    def _build_update_tab(self) -> ttk.Frame:
+        outer, page = self._make_scroll(self.page_area)
+        page.columnconfigure(0, weight=1)
+
+        box = self._group(page, "ProtoX 脚本更新服务（局域网 HTTP）", 0)
+        box.columnconfigure(1, weight=1)
+
+        ttk.Label(box, text="要推送的脚本").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Entry(box, textvariable=self.v_update_script).grid(row=0, column=1, sticky="ew", pady=4)
+        ttk.Button(box, text="浏览…", width=8,
+                   command=self._pick_update_script).grid(row=0, column=2, sticky="w", padx=(8, 0), pady=4)
+
+        ttk.Label(box, text="监听端口").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Entry(box, textvariable=self.v_update_port, width=10).grid(row=1, column=1, sticky="w", pady=4)
+        self.btn_update_toggle = ttk.Button(box, text="启动服务", style="Accent.TButton",
+                                            command=self._toggle_update_server)
+        self.btn_update_toggle.grid(row=1, column=2, sticky="w", padx=(8, 0), pady=4)
+
+        ttk.Label(box, text="本机地址", style="Muted.TLabel").grid(
+            row=2, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Label(box, textvariable=self._update_ips, foreground=ACCENT,
+                  justify="left", wraplength=520).grid(
+            row=2, column=1, columnspan=2, sticky="w", pady=4)
+        ttk.Label(box, text="当前版本", style="Muted.TLabel").grid(
+            row=3, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Label(box, textvariable=self.v_update_version).grid(
+            row=3, column=1, columnspan=2, sticky="w", pady=4)
+
+        ttk.Label(
+            box, style="Muted.TLabel", justify="left", wraplength=560,
+            text="手机 ProtoX 面板里把「更新服务器」填成 http://<上面的IP>:<端口>，"
+                 "点「检查更新」→「安装更新」即可热替换 JS 脚本，无需重签 IPA。"
+                 "版本号取脚本文件的 sha256 前 12 位，改一行就会变。",
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        return outer
+
+    def _pick_update_script(self) -> None:
+        path = filedialog.askopenfilename(
+            title="选择要推送的 ProtoX JS 脚本",
+            filetypes=[("JavaScript", "*.js"), ("所有文件", "*.*")],
+        )
+        if path:
+            self.v_update_script.set(path)
+
+    def _toggle_update_server(self) -> None:
+        if self._update_server and self._update_server.running:
+            self._update_server.stop()
+            self._update_server = None
+            self.btn_update_toggle.configure(text="启动服务")
+            self.v_update_version.set("已停止")
+            self._set_status("更新服务已停止")
+            return
+
+        path = self.v_update_script.get().strip()
+        if not path or not os.path.isfile(path):
+            messagebox.showwarning("缺少脚本", "请先选择要推送的 JS 脚本文件。")
+            return
+        try:
+            port = int(self.v_update_port.get().strip() or "8765")
+            if not (1 <= port <= 65535):
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning("端口无效", "端口必须是 1-65535 的整数。")
+            return
+
+        srv = updateserver_mod.UpdateServer(path, port, log=self._clog)
+        try:
+            srv.start()
+        except Exception as e:
+            messagebox.showerror("启动失败", str(e))
+            return
+        self._update_server = srv
+        self.btn_update_toggle.configure(text="停止服务")
+        info = srv.version_info()
+        self.v_update_version.set(f"{info['version']}  ({info['size']} bytes)")
+        ips = updateserver_mod.UpdateServer.local_ips()
+        self._update_ips.set("\n".join(f"http://{ip}:{port}" for ip in ips))
+        self._set_status(f"更新服务已启动 :{port}")
 
     def _export_on_repo_change(self, *_args) -> None:
         """仓库地址一变就防抖自动读取分支：停顿 0.8s 才发请求，避免逐字输入刷请求。"""

@@ -206,6 +206,7 @@ static void IPATAppendLogLine(NSString *line) {
 #define IPATKeyProtoXEnabled @"IPAToolPanelProtoXEnabled"  // 协议抓包/重发总开关
 #define IPATKeyProtoXScript @"IPAToolPanelProtoXScript"    // 仅 plist：脚本路径（相对 Documents），默认 ProtoX/main.js
 #define IPATKeyProtoXMaxBytes @"IPAToolPanelProtoXMaxBytes" // 仅 plist：单包记录上限字节，默认 4096
+#define IPATKeyProtoXUpdateURL @"IPAToolPanelProtoXUpdateURL" // 更新服务器地址，如 http://192.168.1.5:8765
 
 
 #define IPATKeyButtonFrame @"IPAToolPanelButtonFrame"  // 悬浮按钮位置，NSStringFromCGRect

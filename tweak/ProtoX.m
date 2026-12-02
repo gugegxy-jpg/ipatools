@@ -29,6 +29,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <JavaScriptCore/JavaScriptCore.h>
+#import <CommonCrypto/CommonDigest.h>
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -184,6 +185,9 @@ IPAT_PX_INTERPOSE(ipat_px_recvfrom, recvfrom)
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, JSValue *> *timerCallbacks;
 @property (nonatomic, strong) NSString *scriptRelPath;
 @property (nonatomic, assign) NSUInteger lastDeliveredSeq;
+@property (nonatomic, strong) NSString *remoteVersion;   // 检查更新拿到的远端版本
+@property (nonatomic, strong) NSString *remoteScript;    // 待安装的脚本原文
+@property (nonatomic, assign) NSInteger updateStatus;    // 0=未检查 1=有更新 2=已是最新 -1=失败
 + (instancetype)shared;
 - (void)start;
 - (void)stop;
@@ -299,11 +303,21 @@ static NSData *IPATPXBytesFromHex(NSString *hex) {
     NSDictionary *reg = @{
         IPATRegId: IPATFeatureProtoX,
         IPATRegTitle: @"协议抓包/重发 (脚本)",
-        IPATRegDetail: [NSString stringWithFormat:@"v%@ · %@", IPAT_PROTOX_VERSION,
-                        gPxEnabled ? @"抓包中" : @"已关闭"],
+        IPATRegDetail: [NSString stringWithFormat:@"v%@ · %@ · 脚本 %@", IPAT_PROTOX_VERSION,
+                        gPxEnabled ? @"抓包中" : @"已关闭", [self localScriptVersion]],
         IPATRegMasterKey: IPATKeyProtoXEnabled,
         IPATRegEnabled: @(gPxEnabled),
         IPATRegRows: @[
+            @{ IPATRowKey: IPATKeyProtoXUpdateURL, IPATRowTitle: @"更新服务器",
+               IPATRowKind: IPATRowKindText,
+               IPATRowValue: [self updateURL] ?: @"http://192.168.1.100:8765",
+               IPATRowNote: @"桌面端「更新服务」页显示的 http://IP:端口" },
+            @{ IPATRowKey: @"protox.check", IPATRowTitle: @"检查更新",
+               IPATRowKind: IPATRowKindAction,
+               IPATRowNote: [self updateStatusText] },
+            @{ IPATRowKey: @"protox.install", IPATRowTitle: @"安装更新",
+               IPATRowKind: IPATRowKindAction,
+               IPATRowNote: @"检查到新版本后再点；直接下载并重载脚本" },
             @{ IPATRowKey: @"protox.reload", IPATRowTitle: @"重载脚本",
                IPATRowKind: IPATRowKindAction,
                IPATRowNote: @"改完 Documents/ProtoX/main.js 后点这里立即生效" },
@@ -322,8 +336,14 @@ static NSData *IPATPXBytesFromHex(NSString *hex) {
 - (void)onPanelChange:(NSNotification *)n {
     NSDictionary *ui = n.userInfo;
     if (![ui[IPATChgId] isEqualToString:IPATFeatureProtoX]) return;
+    NSDictionary *values = ui[IPATChgValues];
+    if ([values isKindOfClass:[NSDictionary class]] && values[IPATKeyProtoXUpdateURL]) {
+        [[NSUserDefaults standardUserDefaults] setObject:values[IPATKeyProtoXUpdateURL]
+                                                  forKey:IPATKeyProtoXUpdateURL];
+        [self toast:@"更新服务器已保存"];
+    }
     NSNumber *en = ui[IPATChgEnabled];
-    gPxEnabled = en && en.boolValue ? 1 : 0;
+    if (en) gPxEnabled = en.boolValue ? 1 : 0;
     if (!gPxEnabled) {
         pthread_mutex_lock(&gPxCapLock);
         gPxCapWrite = 0;
@@ -341,7 +361,157 @@ static NSData *IPATPXBytesFromHex(NSString *hex) {
     } else if ([key isEqualToString:@"protox.clear"]) {
         [self clearCaptures];
         [self toast:@"抓包已清空"];
+    } else if ([key isEqualToString:@"protox.check"]) {
+        [self checkUpdate];
+    } else if ([key isEqualToString:@"protox.install"]) {
+        [self installUpdate];
     }
+}
+
+#pragma mark 脚本更新（本地 HTTP 服务）
+
+- (NSString *)updateURL {
+    NSString *u = [[NSUserDefaults standardUserDefaults] stringForKey:IPATKeyProtoXUpdateURL];
+    if (u.length == 0) u = [[NSBundle mainBundle].infoDictionary objectForKey:IPATKeyProtoXUpdateURL];
+    return u.length ? u : nil;
+}
+
+/// 本地脚本版本 = 文件 sha256 前 12 位（和桌面端 UpdateServer 的算法一致）
+- (NSString *)localScriptVersion {
+    NSString *path = [self scriptPath];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return @"内置";
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:12];
+    for (int i = 0; i < 6; i++) [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+
+- (NSString *)updateStatusText {
+    switch (self.updateStatus) {
+        case 1:  return [NSString stringWithFormat:@"发现新版本 %@，点「安装更新」", self.remoteVersion ?: @"?"];
+        case 2:  return @"已是最新版本";
+        case -1: return @"检查失败：检查地址/服务是否可达";
+        default: return @"点这里检查桌面端更新服务";
+    }
+}
+
+- (void)checkUpdate {
+    NSString *base = [self updateURL];
+    if (!base) {
+        self.updateStatus = -1;
+        [self toast:@"请先填更新服务器地址"];
+        [self panelRegister];
+        return;
+    }
+    base = [base stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/"]];
+    NSString *url = [NSString stringWithFormat:@"%@/version", base];
+    IPATAppendLogLine([NSString stringWithFormat:@"[ProtoX] check update: %@", url]);
+
+    NSURLRequest *req = [NSURLRequest requestWithURL:[NSURL URLWithString:url]
+                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                    timeoutInterval:8];
+    __weak typeof(self) weak = self;
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weak handleCheckResponse:data error:error];
+            });
+        }];
+    [task resume];
+}
+
+- (void)handleCheckResponse:(NSData *)data error:(NSError *)error {
+    if (error || !data) {
+        self.updateStatus = -1;
+        IPATAppendLogLine([NSString stringWithFormat:@"[ProtoX] check failed: %@",
+                           error.localizedDescription ?: @"no data"]);
+        [self toast:@"检查更新失败"];
+        [self panelRegister];
+        return;
+    }
+    NSDictionary *info = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    NSString *remote = info[@"version"];
+    if (![remote isKindOfClass:[NSString class]] || remote.length == 0) {
+        self.updateStatus = -1;
+        [self toast:@"更新服务返回格式不对"];
+        [self panelRegister];
+        return;
+    }
+    self.remoteVersion = remote;
+    NSString *local = [self localScriptVersion];
+    if ([remote isEqualToString:local]) {
+        self.updateStatus = 2;
+        IPATAppendLogLine([NSString stringWithFormat:@"[ProtoX] script up to date (%@)", local]);
+        [self toast:@"已是最新版本"];
+    } else {
+        self.updateStatus = 1;
+        IPATAppendLogLine([NSString stringWithFormat:@"[ProtoX] update available %@ -> %@", local, remote]);
+        [self toast:[NSString stringWithFormat:@"发现新版本 %@", remote]];
+    }
+    [self panelRegister];
+}
+
+- (void)installUpdate {
+    if (self.updateStatus != 1 || !self.remoteVersion) {
+        [self toast:@"请先点「检查更新」确认有新版本"];
+        return;
+    }
+    NSString *base = [[self updateURL] stringByTrimmingCharactersInSet:
+                      [NSCharacterSet characterSetWithCharactersInString:@"/"]];
+    NSString *url = [NSString stringWithFormat:@"%@/script", base];
+    __weak typeof(self) weak = self;
+    NSURLRequest *req = [NSURLRequest requestWithURL:[NSURL URLWithString:url]
+                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                    timeoutInterval:10];
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weak handleInstallResponse:data error:error];
+            });
+        }];
+    [task resume];
+}
+
+- (void)handleInstallResponse:(NSData *)data error:(NSError *)error {
+    if (error || !data || data.length == 0) {
+        [self toast:@"下载脚本失败"];
+        IPATAppendLogLine([NSString stringWithFormat:@"[ProtoX] download script failed: %@",
+                           error.localizedDescription ?: @"empty"]);
+        return;
+    }
+    NSString *src = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!src) {
+        [self toast:@"脚本不是 UTF-8 文本"];
+        return;
+    }
+    // 写之前先验证语法，坏脚本不落盘，避免把能用的版本弄坏
+    JSContext *test = [[JSContext alloc] init];
+    test[@"ipat"] = self;
+    [test evaluateScript:src];
+    if (test.exception) {
+        [self toast:@"新脚本语法错误，已取消更新"];
+        IPATAppendLogLine([NSString stringWithFormat:@"[ProtoX] script syntax error: %@", test.exception]);
+        return;
+    }
+
+    NSString *path = [self scriptPath];
+    NSString *dir = [path stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    NSError *writeErr = nil;
+    [src writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&writeErr];
+    if (writeErr) {
+        [self toast:@"脚本写入失败"];
+        IPATAppendLogLine([NSString stringWithFormat:@"[ProtoX] write script failed: %@", writeErr]);
+        return;
+    }
+    self.updateStatus = 2;
+    [self reload];
+    [self toast:@"脚本已更新并重载"];
+    IPATAppendLogLine([NSString stringWithFormat:@"[ProtoX] script updated -> %@", self.remoteVersion]);
+    [self panelRegister];
 }
 
 #pragma mark 脚本加载
