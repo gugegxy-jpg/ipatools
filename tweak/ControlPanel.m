@@ -192,6 +192,7 @@ static UIWindowScene *IPATCpActiveWindowScene(BOOL requireActive) {
 @interface IPATCpController : NSObject
 
 @property (nonatomic, strong) IPATCpWindow *window;
+@property (nonatomic, strong) UIWindow *inputWindow;   // 文本输入弹窗的临时 keyWindow
 @property (nonatomic, strong) IPATCpPassThroughView *hostView;
 @property (nonatomic, strong) UIView *button;
 @property (nonatomic, strong) UILabel *buttonLabel;
@@ -1027,8 +1028,15 @@ static UIWindowScene *IPATCpActiveWindowScene(BOOL requireActive) {
     return y;
 }
 
-/// 文本行被点：在面板自己的 window 上弹输入框（windowLevel 高于系统 Alert，
-/// 不会被游戏画面盖住），保存后刷新显示并通知功能侧
+/// 文本行被点：弹输入框保存配置。
+///
+/// 不能在面板 window 上直接 present：IPATCpWindow.canBecomeKeyWindow = NO
+/// （刻意不抢游戏的 key 状态，否则游戏可能暂停），textField 因此成不了
+/// first responder —— 键盘弹不出来；长按的 UIMenuController（剪切/复制）
+/// 也因为面板 window 层级 UIWindowLevelAlert+100 高于系统菜单窗口而被盖住。
+///
+/// 解法：临时建一个「能当 keyWindow、正常 Alert 层级」的窗口单独承载这次输入，
+/// 关闭后释放并把 key 状态还给原来的窗口。用户看到的还是系统弹窗，只是能打字了。
 - (void)handleTextTap:(UIButton *)button {
     NSInteger index = button.tag;
     if (index < 0 || index >= (NSInteger)self.rowModels.count) return;
@@ -1037,6 +1045,39 @@ static UIWindowScene *IPATCpActiveWindowScene(BOOL requireActive) {
     if (key.length == 0) return;
     BOOL secure = [model[IPATRowSecure] boolValue];
     NSString *title = model[IPATRowTitle] ?: key;
+
+    // 记下当前 keyWindow，弹窗结束后还回去
+    UIWindow *previousKey = nil;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            if (scene.activationState != UISceneActivationStateForegroundActive) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.isKeyWindow) { previousKey = w; break; }
+            }
+        }
+    }
+    if (!previousKey) previousKey = [UIApplication sharedApplication].keyWindow;
+
+    // 临时窗口：普通 Alert 层级（UIMenuController 在其之上，长按气泡不会被盖）
+    UIWindow *inputWindow = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    inputWindow.windowLevel = UIWindowLevelAlert;
+    inputWindow.backgroundColor = [UIColor clearColor];
+    UIViewController *host = [[UIViewController alloc] init];
+    host.view.backgroundColor = [UIColor clearColor];
+    inputWindow.rootViewController = host;
+    [inputWindow makeKeyAndVisible];
+
+    __weak typeof(self) weakSelf = self;
+    __weak UIWindow *weakInput = inputWindow;
+    __weak UIWindow *weakPrev = previousKey;
+    void (^cleanup)(void) = ^{
+        UIWindow *win = weakInput;
+        [win resignKeyWindow];
+        win.hidden = YES;
+        if (weakSelf.inputWindow == win) weakSelf.inputWindow = nil;
+        [weakPrev makeKeyWindow];
+    };
 
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:title
@@ -1049,22 +1090,30 @@ static UIWindowScene *IPATCpActiveWindowScene(BOOL requireActive) {
         tf.clearButtonMode = UITextFieldViewModeWhileEditing;
         tf.autocorrectionType = UITextAutocorrectionTypeNo;
         tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.keyboardType = UIKeyboardTypeDefault;
+        tf.returnKeyType = UIReturnKeyDone;
     }];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-                                              style:UIAlertActionStyleCancel handler:nil]];
+                                              style:UIAlertActionStyleCancel
+                                            handler:^(UIAlertAction *a) { cleanup(); }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"保存"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *a) {
         NSString *text = alert.textFields.firstObject.text ?: @"";
         IPATCpStore(key, text);
-        [self notifyFeature:model[IPATCpRowFeature]];
-        if (self.expanded) {
-            [self rebuildContent];
-            [self layoutPanel];
+        [weakSelf notifyFeature:model[IPATCpRowFeature]];
+        if (weakSelf.expanded) {
+            [weakSelf rebuildContent];
+            [weakSelf layoutPanel];
         }
+        cleanup();
     }]];
-    UIViewController *vc = self.window.rootViewController;
-    [vc presentViewController:alert animated:YES completion:nil];
+
+    self.inputWindow = inputWindow;
+    [host presentViewController:alert animated:YES completion:^{
+        // 动画结束后再抢焦点，确保键盘弹出（present 时抢会被系统忽略）
+        [[alert.textFields firstObject] becomeFirstResponder];
+    }];
 }
 
 /// 功能侧发来的短提示（连接成功 / 失败等），屏幕中上部弹一条几秒消失
