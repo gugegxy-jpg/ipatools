@@ -27,6 +27,22 @@ class SignError(RuntimeError):
     pass
 
 
+def run_hidden(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+    """后台执行外部签名工具，Windows 下不弹黑色控制台窗口。
+
+    GUI 用 pythonw.exe 启动，本身没有控制台；但 zsign.exe / powershell.exe 是
+    控制台子系统程序，直接 subprocess.run 会让 Windows 给它们新建终端窗口。
+    CREATE_NO_WINDOW 负责不分配控制台，STARTUPINFO/SW_HIDE 再兜一层显示策略。
+    """
+    if sys.platform == "win32":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = subprocess.SW_HIDE
+        kwargs.setdefault("creationflags", subprocess.CREATE_NO_WINDOW)
+        kwargs.setdefault("startupinfo", si)
+    return subprocess.run(cmd, **kwargs)
+
+
 def _have(tool: str) -> bool:
     return shutil.which(tool) is not None
 
@@ -181,7 +197,7 @@ def _sign_items(payload_dir: str) -> list[str]:
 def _dump_entitlements(path: str) -> bytes | None:
     """从已有签名中提取 entitlements，避免重签后丢失权限。"""
     try:
-        r = subprocess.run(
+        r = run_hidden(
             ["codesign", "--display", "--entitlements", ":-", path],
             capture_output=True,
             check=False,
@@ -324,11 +340,11 @@ def codesign_one(
             cmd += ["--options", "runtime"]
         cmd += ["--generate-entitlements-der", path]
 
-        r = subprocess.run(cmd, capture_output=True, check=False)
+        r = run_hidden(cmd, capture_output=True, check=False)
         if r.returncode != 0 and "--generate-entitlements-der" in cmd:
             # 老版本 macOS 不支持 DER，降级重试
             cmd.remove("--generate-entitlements-der")
-            r = subprocess.run(cmd, capture_output=True, check=False)
+            r = run_hidden(cmd, capture_output=True, check=False)
         if r.returncode != 0:
             raise SignError(
                 f"codesign 失败：{os.path.basename(path)}\n"
@@ -489,7 +505,7 @@ def zsign_ipa(
     cmd += ["-z", "9", "-o", out_ipa, in_ipa]
 
     try:
-        r = subprocess.run(cmd, capture_output=True, check=False)
+        r = run_hidden(cmd, capture_output=True, check=False)
     finally:
         if tmp and os.path.isfile(tmp):
             try:
@@ -548,7 +564,7 @@ def zsign_dir(
             # Info.plist 先规范化（去注释、去非 ASCII），zsign 那套 XML 解析器
             # 啃不动带中文注释的 plist
             _normalize_plist_for_zsign(bundle)
-            run = subprocess.run(cmd + ["-z", "9", bundle], capture_output=True, check=False)
+            run = run_hidden(cmd + ["-z", "9", bundle], capture_output=True, check=False)
             out = (run.stderr.decode("utf-8", "replace").strip()
                    or run.stdout.decode("utf-8", "replace").strip())
             if run.returncode != 0:
@@ -713,7 +729,7 @@ def zsign_one(
             cmd += ["-e", ent_file]
         cmd += ["-z", "9", app_dir]
         try:
-            r = subprocess.run(cmd, capture_output=True, check=False)
+            r = run_hidden(cmd, capture_output=True, check=False)
         finally:
             if tmp and os.path.isfile(tmp):
                 try:

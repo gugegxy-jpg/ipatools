@@ -633,6 +633,8 @@ typedef double (*SXHIDGetFloatFn)(CFTypeRef, int32_t);
     uint64_t net = [self sampleNetwork];
     float bat = [self sampleBattery];
     float temp = [self sampleTemperature];
+    // 桌面端通过 USB Syslog 读取 HID 实测温度（每秒一条）
+    if (temp >= 0) NSLog(@"[SOLOX_TEMP] %.2f", temp);
 
     if (_showCPU)  _cpu.text  = [NSString stringWithFormat:@"CPU %@%%",
                                  cpu >= 0 ? [NSNumber numberWithInt:(int)(cpu + 0.5)] : @"--"];

@@ -19,7 +19,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 
-from .signer import SignError
+from .signer import SignError, run_hidden
 
 # security find-identity 的输出行：  1) ABCD... "Apple Development: xxx (TEAMID)"
 _IDENTITY_RE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(.*?)"\s*$')
@@ -47,14 +47,14 @@ def _err(r: subprocess.CompletedProcess) -> str:
 
 
 def _run(cmd: list[str]) -> subprocess.CompletedProcess:
-    r = subprocess.run(cmd, capture_output=True, check=False)
+    r = run_hidden(cmd, capture_output=True, check=False)
     if r.returncode != 0:
         raise SignError(f"命令失败: {' '.join(cmd)}\n{_err(r)}")
     return r
 
 
 def _ps(script: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
+    return run_hidden(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
         capture_output=True,
         check=False,
@@ -71,7 +71,7 @@ def find_identities(keychain: str | None = None) -> list[Identity]:
     cmd = ["security", "find-identity", "-v", "-p", "codesigning"]
     if keychain:
         cmd.append(keychain)
-    r = subprocess.run(cmd, capture_output=True, check=False)
+    r = run_hidden(cmd, capture_output=True, check=False)
     text = r.stdout.decode("utf-8", "replace")
     out: list[Identity] = []
     for line in text.splitlines():
@@ -128,7 +128,7 @@ class TempKeychain:
 
     def __enter__(self) -> "TempKeychain":
         _run(["security", "create-keychain", "-p", self.password, self.path])
-        subprocess.run(
+        run_hidden(
             ["security", "set-keychain-settings", "-lut", "21600", self.path],
             capture_output=True,
             check=False,
@@ -145,14 +145,14 @@ class TempKeychain:
             "-P", p12_password,
             "-T", "/usr/bin/codesign",
         ]
-        r = subprocess.run(base + ["-A"], capture_output=True, check=False)
+        r = run_hidden(base + ["-A"], capture_output=True, check=False)
         if r.returncode != 0:  # 新版 macOS 可能不接受 -A
-            r = subprocess.run(base, capture_output=True, check=False)
+            r = run_hidden(base, capture_output=True, check=False)
             if r.returncode != 0:
                 raise SignError(f"导入证书失败（密码错误或文件损坏？）:\n{_err(r)}")
 
         # 避免签名时弹窗要求授权
-        subprocess.run(
+        run_hidden(
             ["security", "set-key-partition-list",
              "-S", "apple-tool:,apple:,codesign:",
              "-s", "-k", self.password, self.path],
@@ -176,7 +176,7 @@ class TempKeychain:
         return ids[0].id
 
     def __exit__(self, *exc) -> None:
-        subprocess.run(["security", "delete-keychain", self.path], capture_output=True, check=False)
+        run_hidden(["security", "delete-keychain", self.path], capture_output=True, check=False)
         shutil.rmtree(self._dir, ignore_errors=True)
 
 

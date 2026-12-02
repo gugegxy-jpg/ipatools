@@ -1,0 +1,23 @@
+{
+	"path": "/",
+	"root": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\ipatool-cyh9frep\\Payload\\MojoLegend.app",
+	"bundle_id": "com.xuehai.fknsg2.v2",
+	"bundle_version": "1.4.2615",
+	"bundle_executable": "MojoLegend",
+	"sha1": "FhJ7yaXmD1JN7N5az+wgwK71OlE=",
+	"sha256": "ImLvUxcLv9hFTP0sEE555S/gjW3WlhsHHe0dZaKZMkc=",
+	"name": "Debug_放2",
+	"files": [
+		"Frameworks\\IPATool.dylib",
+		"Frameworks\\QNet.dylib",
+		"Frameworks\\SoloX.dylib",
+		"MojoLegend"
+	],
+	"changed": [
+		"Frameworks\\IPATool.dylib",
+		"Frameworks\\QNet.dylib",
+		"Frameworks\\SoloX.dylib",
+		"MojoLegend",
+		"embedded.mobileprovision"
+	]
+}
