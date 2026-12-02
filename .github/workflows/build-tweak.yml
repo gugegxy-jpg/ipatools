@@ -96,10 +96,13 @@ jobs:
           echo "=== build-demo.sh exit=$code ===" | tee -a demo-build.log
           exit "$code"
 
-      - name: Inject IPATool into demo
+      - name: Inject IPATool + ProtoX into demo
         run: |
+          # ProtoX 默认关（Info.plist 里 IPAToolPanelProtoXEnabled=true 打开），
+          # 和面板一起注入，便于在 demo 里点「网络自测」验证 hook 抓包
           python3 -m ipatool inject demo/build/IPATDemo.ipa \
             --dylib tweak/build/IPATool.dylib \
+            --dylib tweak/build/ProtoX.dylib \
             --in-place --sign none 2>&1 | tee demo-inject.log
           code=${PIPESTATUS[0]}
           echo "=== inject exit=$code ===" | tee -a demo-inject.log
