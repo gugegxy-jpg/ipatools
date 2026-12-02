@@ -43,6 +43,10 @@
 #include <unistd.h>
 #import "IPATControlShared.h"
 
+// syscall() 在 iOS 上标了 deprecated，但 interpose 原函数必须直进内核避免递归，
+// 这里统一关掉这一项警告（QNet 同理），避免淹没真正的编译问题。
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
 #ifndef SYS_sendto
 #define SYS_sendto 29
 #endif
@@ -83,10 +87,8 @@ static int gPxMaxBytes = 4096;
 
 #pragma mark - 原函数：syscall 直进内核
 
-// iOS 把 syscall() 标成 deprecated，但绕过 libc 符号避免 interpose 递归只有这条路；
-// QNet 里也一样，显式关掉噪音警告，别让它淹没真正的编译问题。
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+// iOS 把 syscall() 标成 deprecated，但绕过 libc 符号避免 interpose 递归只有这条路。
+// 文件顶部已统一关掉 -Wdeprecated-declarations。
 
 static ssize_t IPATPXRawSend(int fd, const void *buf, size_t n, int flags,
                              const struct sockaddr *addr, socklen_t addrlen) {
@@ -564,8 +566,6 @@ static NSData *IPATPXBytesFromHex(NSString *hex) {
 }
 
 @end
-
-#pragma clang diagnostic pop
 
 #pragma mark - 注入入口
 
