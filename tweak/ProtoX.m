@@ -83,6 +83,11 @@ static int gPxMaxBytes = 4096;
 
 #pragma mark - 原函数：syscall 直进内核
 
+// iOS 把 syscall() 标成 deprecated，但绕过 libc 符号避免 interpose 递归只有这条路；
+// QNet 里也一样，显式关掉噪音警告，别让它淹没真正的编译问题。
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
 static ssize_t IPATPXRawSend(int fd, const void *buf, size_t n, int flags,
                              const struct sockaddr *addr, socklen_t addrlen) {
     return (ssize_t)syscall(SYS_sendto, fd, buf, n, flags, addr, addrlen);
@@ -559,6 +564,8 @@ static NSData *IPATPXBytesFromHex(NSString *hex) {
 }
 
 @end
+
+#pragma clang diagnostic pop
 
 #pragma mark - 注入入口
 
