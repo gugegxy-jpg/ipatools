@@ -125,6 +125,7 @@ static void IPATAppendLogLine(NSString *line) {
 #define IPATFeaturePlugins @"plugins"
 #define IPATFeatureQNet @"qnet"
 #define IPATFeatureFiles @"files"
+#define IPATFeatureProtoX @"protox"   // 脚本化协议抓包/重发（JavaScriptCore 壳）
 
 #pragma mark - 注册（IPATControlRegisterNotification 的 userInfo）
 
@@ -201,6 +202,10 @@ static void IPATAppendLogLine(NSString *line) {
 
 #define IPATKeyFilesEnabled @"IPAToolPanelFilesEnabled"  // 已弃用：文件功能常开，只看 Info.plist 的 Enabled
 #define IPATKeyFilesImportDir @"IPAToolPanelFilesImportDir"  // 仅 plist：导入的默认落地目录（相对沙盒）
+
+#define IPATKeyProtoXEnabled @"IPAToolPanelProtoXEnabled"  // 协议抓包/重发总开关
+#define IPATKeyProtoXScript @"IPAToolPanelProtoXScript"    // 仅 plist：脚本路径（相对 Documents），默认 ProtoX/main.js
+#define IPATKeyProtoXMaxBytes @"IPAToolPanelProtoXMaxBytes" // 仅 plist：单包记录上限字节，默认 4096
 
 
 #define IPATKeyButtonFrame @"IPAToolPanelButtonFrame"  // 悬浮按钮位置，NSStringFromCGRect

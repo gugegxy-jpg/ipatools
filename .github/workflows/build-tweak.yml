@@ -56,10 +56,11 @@ jobs:
           IPATOOL_MIN_IOS: ${{ inputs.min_ios || '14.0' }}
           IPATOOL_ARCHS: ${{ inputs.archs || 'arm64' }}
           # 悬浮面板 + 文件导入导出合编成 IPATool.dylib；
-          # 性能悬浮窗单独出 SoloX.dylib。
+          # 性能悬浮窗单独出 SoloX.dylib；
+          # ProtoX = 脚本化协议抓包/重发壳（JavaScriptCore，默认关）。
           # QNet（弱网）/ PluginLoader（运行时插件）默认不编，
           # 需要时手动改这里或在本地给 build.sh 传 IPATOOL_TARGETS。
-          IPATOOL_TARGETS: IPATool SoloX
+          IPATOOL_TARGETS: IPATool SoloX ProtoX
         run: |
           mkdir -p tweak/build
           chmod +x tweak/build.sh

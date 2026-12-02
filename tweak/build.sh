@@ -91,6 +91,9 @@ sources_for_target() {
     SoloX)
       printf '%s\n' "$HERE/SoloX.m"
       ;;
+    ProtoX)
+      printf '%s\n' "$HERE/ProtoX.m"
+      ;;
     *)
       if [[ "$1" == "ControlPanel" ]]; then
         printf '%s\n' "$HERE/$1.m" "$OUT_DIR/IPAToolIcon.m"
@@ -106,6 +109,8 @@ frameworks_for_source() {
   case "$(basename "$1" .m)" in
     # UniformTypeIdentifiers 是 iOS 14 才有的框架，用 weak 链接兼容更低的部署目标
     FileBridge)  printf '%s\n' -weak_framework UniformTypeIdentifiers -lz ;;
+    # JavaScriptCore 是 iOS 系统自带框架，脚本引擎直接用
+    ProtoX)      printf '%s\n' -framework JavaScriptCore ;;
   esac
 }
 
