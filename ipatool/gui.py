@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import fnmatch
 import io
 import json
 import os
@@ -43,6 +44,47 @@ else:
 OPT_DEFAULT = "(默认)"
 PASSWORD_MASK = "********"
 APP_TITLE = "ipatool"
+
+
+def _parse_gitignore(root: str) -> list[tuple[str, bool]]:
+    """读取 root/.gitignore，返回 [(pattern, 是否取反(!)), ...]。
+
+    推送时遵守 .gitignore：以后新增忽略项只改 .gitignore 即可，
+    不必再改这里的代码。仓库没有 .gitignore 时返回空列表。
+    """
+    out: list[tuple[str, bool]] = []
+    try:
+        with open(os.path.join(root, ".gitignore"), "r",
+                  encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                neg = line.startswith("!")
+                if neg:
+                    line = line[1:].strip()
+                if line:
+                    out.append((line, neg))
+    except OSError:
+        pass
+    return out
+
+
+def _gitignore_match(pattern: str, rel: str, is_dir: bool) -> bool:
+    """够用即止的 gitignore 匹配：支持 *.ext、name、dir/、path/to/dir/。"""
+    p = pattern.replace("\\", "/").lstrip("/")
+    if not p:
+        return False
+    if p.endswith("/"):
+        p = p.rstrip("/")
+        if "/" in p:
+            return rel == p or rel.startswith(p + "/")
+        parts = rel.split("/")
+        return p in parts
+    if "/" in p:
+        return rel == p or rel.startswith(p + "/") or fnmatch.fnmatch(rel, p)
+    name = rel.rsplit("/", 1)[-1]
+    return fnmatch.fnmatch(name, p)
 
 
 def _gui_config_path() -> str:
@@ -2242,35 +2284,50 @@ class IpatoolGui:
             return None
         out = []
         skipped = []
-        skip_dirs = {".git", "__pycache__"}
-        skip_dir_prefixes = ("sim_",)   # 仿真测试数据目录，仓库不需要
-        skip_file_prefixes = ("sim",)   # 仿真运行日志（如 simrun2.txt），仓库不需要
-        skip_files = {"importer_config.json"}   # 含 GitHub / Codemagic Token，禁止上传
-        # 构建产物 / 大二进制：GitHub Contents API 单文件上限 ~1MB，且仓库不需要
-        # 证书 / 私钥 / 描述文件：严禁上传（防泄露开发证书）
+        patterns = _parse_gitignore(local)   # 以仓库 .gitignore 为准（.zsign_cache/ 等）
+        # 硬兜底：即使 .gitignore 缺失/写错，这些也绝不上传（含 Token、证书、私钥）
+        skip_files = {"importer_config.json"}
         skip_ext = {".ipa", ".zip", ".exe", ".dylib", ".bin", ".pyc", ".log",
                     ".p12", ".mobileprovision", ".provisionprofile",
                     ".cer", ".crt", ".pem", ".key", ".pfx"}
         MAX_BYTES = 1 * 1024 * 1024
+
+        def ignored(rel: str, is_dir: bool) -> bool:
+            hit = False
+            for pat, neg in patterns:
+                if _gitignore_match(pat, rel, is_dir):
+                    hit = not neg
+            return hit
+
         for root, dirs, fns in os.walk(local):
+            rel_root = os.path.relpath(root, local).replace(os.sep, "/")
+            # .git / __pycache__ 不写在 .gitignore 里（git 自己处理），这里必须硬排除
             dirs[:] = [d for d in dirs
-                       if d not in skip_dirs
-                       and not d.startswith(skip_dir_prefixes)]
+                       if d not in (".git", "__pycache__")
+                       and not ignored((rel_root + "/" + d) if rel_root != "." else d, True)]
             for fn in fns:
-                if fn in skip_files or fn.lower().endswith(tuple(skip_ext)) \
-                        or fn.lower().startswith(skip_file_prefixes):
-                    skipped.append((fn, "忽略类型"))
+                rel = (rel_root + "/" + fn) if rel_root != "." else fn
+                if fn in skip_files or fn.lower().endswith(tuple(skip_ext)):
+                    skipped.append((rel, "敏感/忽略类型"))
+                    continue
+                if ignored(rel, False):
+                    skipped.append((rel, ".gitignore"))
                     continue
                 full = os.path.join(root, fn)
                 try:
                     if os.path.getsize(full) > MAX_BYTES:
-                        skipped.append((fn, "超 1MB"))
+                        skipped.append((rel, "超 1MB"))
                         continue
                 except OSError:
                     continue
-                rel = os.path.relpath(full, local).replace(os.sep, "/")
                 out.append((rel, full))
+        # 只打印被跳过的目录名/文件名前缀，避免缓存文件多时刷屏
+        shown = set()
         for fn, why in skipped:
+            key = (fn.split("/")[0], why)
+            if key in shown:
+                continue
+            shown.add(key)
             self._clog(f"跳过 {fn}（{why}，不上传）")
         if not out:
             messagebox.showerror("错误", f"本地文件夹没有任何文件: {local}")

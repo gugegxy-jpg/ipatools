@@ -44,3 +44,6 @@ diag_sign.py
 
 # zsign 签名时生成的缓存目录，别进仓库
 .zsign_cache/
+
+# 本地下载的 Actions 产物目录（排查用，非源码）
+_artifacts_*/
