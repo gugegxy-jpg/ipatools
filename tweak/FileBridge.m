@@ -17,9 +17,11 @@
 //    4. 弹系统界面之前先发 IPATControlVisibility 让悬浮窗躲开：
 //       悬浮窗的 windowLevel 比 Alert 还高，不躲开会盖在文档选择器上面。
 //    5. 导入的默认落地目录取 Info.plist 的 ImportDir（相对沙盒），界面里挑完只用于本次。
-//    6. 导入一律覆盖：落地目录里已有的同名文件 / 文件夹直接顶掉（文件夹整棵替换），
-//       不再生成 xxx-2 这种副本——热更资源就是要整体换。覆盖走系统的
-//       replaceItemAtURL（同卷原子操作），游戏只会看到旧的完整内容或新的完整内容。
+//    6. 导入一律「合并覆盖」：同名文件原子顶掉，同名目录往下递归合并，
+//       落地目录里本次没导进来的条目一律保留 —— 游戏热更目录里常有不在这次
+//       zip 里的配置表（csv），整棵替换会把它们删掉，Lua 读表就拿到 nil
+//       （FestivalManager.lua:63 csvData nil）。覆盖走 rename(2)（同卷原子操作），
+//       不存在「先删旧再放新」的空窗。
 //
 //  Info.plist（ipatool --files 会自动写入 IPAToolFiles）：
 //    Enabled(bool)    默认 YES；NO 表示面板上的动作行点了只提示「功能已关闭」
@@ -109,8 +111,11 @@ static BOOL IPATFbIsWithin(NSString *child, NSString *root) {
 }
 
 static NSString *IPATFbImportRelative(void) {
-    id stored = IPATFbStored(IPATKeyFilesImportDir);
-    id value = [stored isKindOfClass:[NSString class]] ? stored : IPATFbConfig()[@"ImportDir"];
+    // 只认 Info.plist。面板早就移除了「导入目录」这一项，继续读 NSUserDefaults
+    // 会让老设备上的残留值（设备本地、账号之间不同）一直压过新配置，
+    // 表现就是「别的设备正常，只有这台导入后游戏找不到配置」。
+    // 和 IPATFbEnabled 的处理方式对齐：面板上拿掉的项不再读旧键。
+    id value = IPATFbConfig()[@"ImportDir"];
     if ([value isKindOfClass:[NSString class]] && [value length] > 0) return value;
     return IPATFbDefaultImportRelative;
 }
@@ -535,153 +540,89 @@ static BOOL IPATFbMoveItem(NSString *src, NSString *dst, NSError **error) {
     return [[NSFileManager defaultManager] moveItemAtPath:src toPath:dst error:error];
 }
 
-/// 目标目录「整体改名」被拒时的退路：保留 final 这个目录对象，只换里面的内容。
+/// 递归合并：把 src 覆盖到 dst，但**保留 dst 里 src 没有的条目**。
 ///
-/// 真机 App 容器的 Documents 是系统看护的目录（文件 App / 备份 / 文件提供者都盯着它），
-/// 直接 rename 掉它经常被拒（EPERM / EBUSY），而它在 LiveContainer 那种普通子目录里
-/// 又是允许的——同一个包在 LC 里导得进去、在真容器里导不进去就是这么来的。
-/// 目录里的子项改名没人拦，所以改成逐条换：同名子项先挂垃圾桶名再换新的，
-/// 新包里没有的旧子项也清掉，保证结果和整包替换一致。
-static BOOL IPATFbReplaceChildren(NSString *staging, NSString *final, NSError **error) {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    // 只有两边都是目录才有得换；文件对文件走不了逐条，别把「什么都没换」报成成功
-    BOOL srcIsDir = NO, dstIsDir = NO;
-    if (!([fm fileExistsAtPath:staging isDirectory:&srcIsDir] && srcIsDir &&
-          [fm fileExistsAtPath:final isDirectory:&dstIsDir] && dstIsDir)) {
-        IPATFbLog(@"逐条落地用不上：源/目标不都是目录（%@ / %@）",
-                  staging.lastPathComponent, final.lastPathComponent);
-        if (error && !*error)
-            *error = [NSError errorWithDomain:@"IPAToolFiles" code:9
-                                  userInfo:@{NSLocalizedDescriptionKey:
-                                             @"整体替换失败，且目标不是目录，没法逐条换"}];
+/// 游戏热更目录里通常还有这次没导进来的配置表（csv）。以前走「整包替换」，
+/// 会把这些条目当成多余旧项清掉，FestivalManager.lua 读 csvData 就拿到 nil，
+/// 同一账号只有导过资源的那台设备会报错。所以导入一律改成合并覆盖：
+/// 同名目录继续往下合并，同名文件原子覆盖，只有文件/目录类型冲突时
+/// 才把旧项挪到垃圾桶（后台删），绝不直接删游戏原有内容。
+static BOOL IPATFbMergeTree(NSString *src, NSString *dst, NSError **error, NSInteger depth) {
+    if (depth > 64) {
+        if (error) *error = [NSError errorWithDomain:@"IPAToolFiles" code:10
+                              userInfo:@{NSLocalizedDescriptionKey: @"目录层级过深，跳过合并"}];
         return NO;
     }
-    chmod(final.fileSystemRepresentation, 0755);   // 上次导入可能把它锁成只读，先放开
-    NSArray<NSString *> *wanted = [fm contentsOfDirectoryAtPath:staging error:NULL] ?: @[];
-    NSArray<NSString *> *have   = [fm contentsOfDirectoryAtPath:final   error:NULL] ?: @[];
-    NSMutableArray<NSString *> *trashList = [NSMutableArray array];
-    NSInteger failed = 0, landed = 0;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL srcIsDir = NO, dstIsDir = NO;
+    BOOL hasSrc = [fm fileExistsAtPath:src isDirectory:&srcIsDir];
+    BOOL hasDst = [fm fileExistsAtPath:dst isDirectory:&dstIsDir];
+    if (!hasSrc) return YES;   // 源已不在（被同包内其他条目覆盖），跳过
 
-    for (NSString *name in wanted) {
-        if ([name hasPrefix:@".ipatool-trash-"]) continue;
-        NSString *src  = [staging stringByAppendingPathComponent:name];
-        NSString *dst  = [final stringByAppendingPathComponent:name];
+    if (!hasDst) {
+        NSError *e = nil;
+        if (IPATFbMoveItem(src, dst, &e)) return YES;
+        // 父目录被旧版锁成只读时挪不进去，只放开这一层，不递归动游戏目录
+        IPATFbLog(@"落地 %@ 失败（%@），放开父目录权限重试",
+                  dst.lastPathComponent, IPATFbErrText(e));
+        IPATFbSetPathWritable([dst stringByDeletingLastPathComponent], YES);
+        if (IPATFbMoveItem(src, dst, error)) return YES;
+        if (error && !*error) *error = e;
+        return NO;
+    }
+
+    if (srcIsDir && dstIsDir) {
+        NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:src error:NULL] ?: @[];
+        NSInteger failed = 0;
+        for (NSString *name in names) {
+            if ([name hasPrefix:@".ipatool-trash-"]) continue;
+            if (!IPATFbMergeTree([src stringByAppendingPathComponent:name],
+                                 [dst stringByAppendingPathComponent:name], error, depth + 1)) {
+                IPATFbLog(@"  ‑ 合并 %@ 失败", name);
+                failed++;
+            }
+        }
+        return failed == 0;
+    }
+
+    if (srcIsDir != dstIsDir) {
+        // 文件要占目录的位置（或反过来）：先把旧项挂垃圾桶名再后台删，
+        // 不能直接 removeItemAtPath —— 万一那是游戏的配置目录就没了
         NSString *trash = [dst stringByAppendingFormat:@".ipatool-trash-%@",
                            [NSUUID UUID].UUIDString];
-        if ([fm fileExistsAtPath:dst]) {
-            NSError *e = nil;
+        NSError *e = nil;
+        if (!IPATFbMoveItem(dst, trash, &e)) {
+            IPATFbSetPathWritable(dst, YES);
+            IPATFbSetPathWritable([dst stringByDeletingLastPathComponent], YES);
             if (!IPATFbMoveItem(dst, trash, &e)) {
-                IPATFbLog(@"  ‑ 旧 %@ 挪不走：%@", name, IPATFbErrText(e));
-                failed++;
-                continue;
+                if (error) *error = e;
+                return NO;
             }
-            [trashList addObject:trash];
         }
-        NSError *e2 = nil;
-        if (!IPATFbMoveItem(src, dst, &e2)) {
-            IPATFbLog(@"  ‑ 新 %@ 放不进去：%@", name, IPATFbErrText(e2));
-            failed++;
-            continue;
-        }
-        landed++;
+        NSString *trashPath = [trash copy];
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+            IPATFbSetTreeWritable(trashPath, YES);
+            [[NSFileManager defaultManager] removeItemAtPath:trashPath error:NULL];
+        });
+        return IPATFbMoveItem(src, dst, error);
     }
 
-    // 新包里没有的旧条目按整包替换的语义清掉，同样先挂垃圾桶名再慢慢删
-    NSSet<NSString *> *wantedSet = [NSSet setWithArray:wanted];
-    for (NSString *name in have) {
-        if ([wantedSet containsObject:name] || [name hasPrefix:@".ipatool-trash-"]) continue;
-        NSString *old = [final stringByAppendingPathComponent:name];
-        NSString *trash = [old stringByAppendingFormat:@".ipatool-trash-%@",
-                           [NSUUID UUID].UUIDString];
-        if (IPATFbMoveItem(old, trash, NULL)) [trashList addObject:trash];
-        else IPATFbLog(@"  ‑ 多余的旧项 %@ 挪不走，先留着", name);
-    }
-
-    NSArray<NSString *> *trashes = [trashList copy];
-    NSString *leftover = [staging copy];
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
-        NSFileManager *fm2 = [NSFileManager defaultManager];
-        for (NSString *t in trashes) {
-            IPATFbSetTreeWritable(t, YES);
-            [fm2 removeItemAtPath:t error:NULL];
-        }
-        IPATFbSetTreeWritable(leftover, YES);
-        [fm2 removeItemAtPath:leftover error:NULL];
-    });
-
-    IPATFbLog(@"逐条落地：成功 %ld 项，失败 %ld 项", (long)landed, (long)failed);
-    if (failed > 0) {
-        if (error) *error = [NSError errorWithDomain:@"IPAToolFiles" code:8
-                                         userInfo:@{NSLocalizedDescriptionKey:
-                                                    [NSString stringWithFormat:
-                                                     @"逐条落地时有 %ld 项没进去（成功 %ld 项）",
-                                                     (long)failed, (long)landed]}];
-        return NO;
-    }
-    return YES;
+    // 都是文件：rename(2) 原子覆盖。旧版可能把文件锁成 0444，失败时放开重试
+    NSError *e = nil;
+    if (IPATFbMoveItem(src, dst, &e)) return YES;
+    IPATFbLog(@"覆盖 %@ 失败（%@），放开权限重试", dst.lastPathComponent, IPATFbErrText(e));
+    IPATFbSetPathWritable(dst, YES);
+    IPATFbSetPathWritable([dst stringByDeletingLastPathComponent], YES);
+    return IPATFbMoveItem(src, dst, error);
 }
 
-/// 把已经备好的临时项（同卷）放到 final 位置上；final 上已有同名项就覆盖：
-/// 文件换掉、文件夹整棵替换，保证导入完的内容和包里完全一致（热更目录就是要整体换）。
-///
-/// 替换刻意做成两次 rename，不走「递归删除旧目录 + 移动新目录」：
-/// 删几个 G 的热更目录要几秒到十几秒，这段空窗里游戏扫目录会看到资源没了
-/// （贴图丢失 / 报资源错误 / 闪退）。rename 是同卷原子操作，只有一瞬间；
-/// 旧内容先挂到旁边的垃圾桶名，删它放到后台慢慢做，不挡着替换完成。
-/// 中途失败会把旧内容换回原位，不让目录凭空消失。
+/// 把已经备好的临时项（同卷 rename）合并到 final 位置。
+/// 只覆盖同名项，绝不删除 final 里本次没导进来的内容 —— 游戏热更目录里
+/// 往往还有别的配置表，删掉任何一个都会让 Lua 读表拿到 nil（csvData=nil）。
+/// 所有写动作都走 IPATFbMoveItem 的 rename，不会先删旧再放新，
+/// 因此不存在「资源目录空窗」被游戏扫到的问题。
 static BOOL IPATFbReplaceIntoPlace(NSString *staging, NSString *final, NSError **error) {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *parent = final.stringByDeletingLastPathComponent;
-
-    if (![fm fileExistsAtPath:final]) {
-        NSError *moveError = nil;
-        if (IPATFbMoveItem(staging, final, &moveError)) return YES;
-        // 挪不动多半是目标父目录被锁成只读（上次导入留下的 / 目录本身只读），
-        // 放开权限再试一次：整包解压都做完了，卡在这一步太亏
-        IPATFbLog(@"直接落地失败（%@），放开权限重试", IPATFbErrText(moveError));
-        IPATFbSetTreeWritable(parent, YES);
-        if (IPATFbMoveItem(staging, final, &moveError)) return YES;
-        IPATFbLog(@"放开权限后还是落不进去：%@", IPATFbErrText(moveError));
-        if (error) *error = moveError;
-        return NO;
-    }
-
-    NSString *trash = [final stringByAppendingFormat:@".ipatool-trash-%@",
-                       [NSUUID UUID].UUIDString];
-    NSError *moveError = nil;
-    if (!IPATFbMoveItem(final, trash, &moveError)) {
-        IPATFbLog(@"旧内容挪不走（%@），放开权限重试", IPATFbErrText(moveError));
-        IPATFbSetTreeWritable(final, YES);
-        IPATFbSetTreeWritable(parent, YES);
-        if (!IPATFbMoveItem(final, trash, &moveError)) {
-            IPATFbLog(@"旧内容还是挪不走：%@", IPATFbErrText(moveError));
-            // 目录对象本身挪不动（真机容器里的 Documents 常这样），
-            // 改成留着它、只换里面的内容
-            IPATFbLog(@"改走逐条落地：保留 %@ 这个目录，只替换里面的条目", final.lastPathComponent);
-            return IPATFbReplaceChildren(staging, final, error);
-        }
-    }
-
-    NSError *inError = nil;
-    if (!IPATFbMoveItem(staging, final, &inError)) {
-        IPATFbLog(@"新内容挪不进去：%@（正在把旧内容换回原位）", IPATFbErrText(inError));
-        IPATFbMoveItem(trash, final, NULL);   // 换回原位，别让目录消失
-        // 换回也失败的话落地目录就凭空没了，这个必须留痕
-        if (![fm fileExistsAtPath:final]) {
-            IPATFbLog(@"⚠️ 旧内容换回失败！%@ 现在叫 %@，手动改回来才能恢复",
-                      final, trash.lastPathComponent);
-            if (error) *error = inError;
-            return NO;
-        }
-        IPATFbLog(@"改走逐条落地：保留 %@ 这个目录，只替换里面的条目", final.lastPathComponent);
-        return IPATFbReplaceChildren(staging, final, error);
-    }
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
-        // 旧内容可能上次被锁成只读了，只读目录里的文件删不掉，先放开权限再清
-        IPATFbSetTreeWritable(trash, YES);
-        [[NSFileManager defaultManager] removeItemAtPath:trash error:NULL];
-    });
-    return YES;
+    return IPATFbMergeTree(staging, final, error, 0);
 }
 
 /// 导入用的临时工作目录（tmp 下，每次导入重建）。
@@ -1216,6 +1157,11 @@ typedef NS_ENUM(NSInteger, IPATFbPickerPurpose) {
 }
 
 - (void)start {
+    // 旧版曾把整棵热更目录递归锁成只读。无论本次是否启用文件功能都要先恢复，
+    // 否则用户重签成「没选 --files」的合编包（Enabled=NO）时，这些目录会
+    // 永远停在 0555/0444，游戏热更写不进配置表 → csvData=nil。
+    [self restoreWritableLocks];
+
     // 三个功能合编在同一个 dylib 里，不检查的话没选文件功能也会挂上悬浮窗入口
     if (!IPATFbEnabled()) {
         IPATFbLog(@"文件功能未启用（IPAToolFiles.Enabled = NO）");
@@ -1234,7 +1180,6 @@ typedef NS_ENUM(NSInteger, IPATFbPickerPurpose) {
                selector:@selector(handleAction:)
                    name:IPATControlActionNotification
                  object:nil];
-    [self restoreWritableLocks];   // 上次导入锁成只读的目录，这趟启动恢复成可写
     [self registerWithPanel];
     IPATFbLog(@"文件导入导出已就绪（导入目录：%@）", IPATFbImportRelative());
 }
@@ -2176,9 +2121,12 @@ static BOOL IPATFbZipParseEntry(const uint8_t *cd, uint64_t cdSize, uint64_t *po
         if (id == 0x0001) {   // ZIP64
             const uint8_t *p = extra + off + 4;
             const uint8_t *end = extra + off + 4 + size;
-            if (*uncompSize == 0xFFFFFFFFFFFFFFFFULL && p + 8 <= end) { *uncompSize = IPATFbZipU64(p); p += 8; }
-            if (*compSize == 0xFFFFFFFFFFFFFFFFULL && p + 8 <= end) { *compSize = IPATFbZipU64(p); p += 8; }
-            if (*localOffset == 0xFFFFFFFFFFFFFFFFULL && p + 8 <= end) { *localOffset = IPATFbZipU64(p); p += 8; }
+            // 中央目录里这三个字段是 32 位，哨兵是 0xFFFFFFFF（不是 64 位全 1）。
+            // 之前按 64 位哨兵判断，真实值永远读不到，>4G 的 zip 回导时
+            // localOffset 会停在 0xFFFFFFFF，解压必然失败。
+            if (*uncompSize == 0xFFFFFFFFULL && p + 8 <= end) { *uncompSize = IPATFbZipU64(p); p += 8; }
+            if (*compSize == 0xFFFFFFFFULL && p + 8 <= end) { *compSize = IPATFbZipU64(p); p += 8; }
+            if (*localOffset == 0xFFFFFFFFULL && p + 8 <= end) { *localOffset = IPATFbZipU64(p); p += 8; }
         }
         off = (uint16_t)(off + 4 + size);
     }
@@ -2708,15 +2656,19 @@ done:
     // 只有冷启动才会按新内容重新加载；同时热更没停时进程一退就不会再往里写，
     // 免得把我们导进去的内容又盖回去
     if (copied > 0) {
+        // ImportLock 默认 NO，别再说「已锁成只读」——之前这句话让人以为权限
+        // 已经处理过，忽略了真正的问题：整包替换把没导进来的配置表删了
+        NSString *lockHint = IPATFbLockAfterImport()
+            ? @"已把导入的文件锁成只读（重开游戏会自动恢复可写）；\n"
+            : @"导入的文件保持可写，游戏热更不受影响；\n";
         UIAlertController *done =
             [UIAlertController alertControllerWithTitle:@"导入完成"
                                                 message:[NSString stringWithFormat:
-                                                         @"内容已覆盖到 %@%@。\n\n"
-                                                         @"已把导入的内容锁成只读，热更线程"
-                                                         @"写不进来（重开游戏会自动恢复可写）；"
+                                                         @"内容已合并到 %@%@。\n\n"
+                                                         @"%@"
                                                          @"进程里已加载的旧资源不会跟着换，"
                                                          @"杀掉游戏冷启动才会按新内容重新加载。",
-                                                         where, over]
+                                                         where, over, lockHint]
                                          preferredStyle:UIAlertControllerStyleAlert];
         // 只留「退出游戏」：导入完就是要冷启动按新资源加载，不给「知道了」的退路，
         // 免得留在旧进程里继续跑，白导一趟（不点就一直停在这个框上）
