@@ -682,6 +682,7 @@ static BOOL IPATFbReplaceIntoPlace(NSString *staging, NSString *final, NSError *
         [[NSFileManager defaultManager] removeItemAtPath:trash error:NULL];
     });
     return YES;
+}
 
 /// 导入用的临时工作目录（tmp 下，每次导入重建）。
 /// 故意不放落地目录里：热更过程中游戏会扫资源目录，看到一个正在解压的
