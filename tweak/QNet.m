@@ -4,12 +4,17 @@
 //
 //  设计要点：
 //    1. 只对当前 App 生效：dylib 注入在游戏进程里，改的是这个进程自己的 socket 读写
-//       （send / sendto / recv / recvfrom / read / write），系统设置、Wi-Fi、
+//       （send / sendto / sendmsg / recv / recvfrom / recvmsg），系统设置、Wi-Fi、
 //       其它 App 的网络完全不受影响，也不用装描述文件 / VPN / 代理。
 //    2. 拦截方式用 dyld 的 __DATA,__interpose（系统自带的符号插入，不需要第三方库）：
-//       替换 libc 的 socket 读写函数（send / sendto / sendmsg / recv / recvfrom /
-//       recvmsg / read / write / readv / writev / close）。原函数一律用 syscall()
-//       直接调内核，不走 libc 符号，所以不会递归回自己的实现。
+//       只替换 socket 专属函数（send / sendto / sendmsg / recv / recvfrom /
+//       recvmsg / close）。原函数一律用 syscall() 直接调内核，不走 libc 符号，
+//       所以不会递归回自己的实现。
+//       ★ 绝不 hook read / write / readv / writev：那是所有文件 IO 的主力入口。
+//         曾经 hook 过并用 getsockopt + fd 缓存判断是不是 socket，但 fd 会被复用，
+//         close 的 hook 又拦不全（符号插入不回溯已绑定调用点），缓存残留会让
+//         游戏读配置表的普通文件被当成 socket 走 recvfrom，直接返回 ENOTSOCK，
+//         表现为读到的 csv 配置为空 / csvData nil。游戏资源比兼容旧式网络库重要。
 //       两个必须知道的边界：符号插入对「声明它的镜像自己」不生效（dyld 防递归），
 //       所以别用「在自己 dylib 里调 send 看计数」来判断有没有生效；插入表也不回溯
 //       已经绑定好的指针——换过宿主（LiveContainer 这类用 dlopen 加载 guest 的）
@@ -25,8 +30,8 @@
 //       手动改参数 / 手动关开关，都会把「启用中的预设」清掉，免得状态和参数对不上。
 //       上行延迟是「异步晚一点再发」：不阻塞游戏线程，免得游戏掉帧。
 //       下行延迟阻塞在网络线程上（本来就是等数据的线程），这才是弱网该有的体感。
-//    4. 只对 socket 生效：read / write 也会被拦，但先用 getsockopt 判断 fd 是不是
-//       socket（结果按 fd 缓存），文件读写直接放行，不会拖慢游戏读资源。
+//    4. 只对 socket 生效：只拦 socket 专属函数，普通文件的 read / write 根本不过
+//       我们的代码，既不会拖慢游戏读资源，也不可能把文件读写误判成网络操作。
 //    5. 实时速率：统计上下行字节数，弹窗里每 0.5 秒刷一次，方便对照限速有没有生效。
 //
 //  已知边界（说在前面，免得到时候当成 bug）：
@@ -187,7 +192,7 @@ static uint64_t IPATQnDelayUs(int delayMs, int jitterMs) {
     return (uint64_t)total * 1000ull;
 }
 
-/// 这个 fd 是不是 socket（结果缓存下来，read/write 就不会每次都去问内核）
+/// 这个 fd 是不是 socket（结果按 fd 缓存，send/recv 系列就不用每次问内核）
 static BOOL IPATQnIsSocketFd(int fd) {
     if (fd < 0 || fd >= IPAT_QN_FD_MAX) return NO;
     pthread_mutex_lock(&gQnLock);
@@ -225,14 +230,6 @@ static ssize_t IPATQnRawSendMsg(int fd, const struct msghdr *msg, int flags) {
 
 static ssize_t IPATQnRawRecvMsg(int fd, struct msghdr *msg, int flags) {
     return (ssize_t)syscall(SYS_recvmsg, fd, msg, flags);
-}
-
-static ssize_t IPATQnRawWriteV(int fd, const struct iovec *iov, int iovcnt) {
-    return (ssize_t)syscall(SYS_writev, fd, iov, iovcnt);
-}
-
-static ssize_t IPATQnRawReadV(int fd, const struct iovec *iov, int iovcnt) {
-    return (ssize_t)syscall(SYS_readv, fd, iov, iovcnt);
 }
 
 static void IPATQnBucketReset(IPATQnBucket *bucket, double bytesPerSec) {
@@ -470,16 +467,6 @@ static ssize_t ipat_qn_recvfrom(int fd, void *buf, size_t nbytes, int flags,
     return IPATQnRecvHook(fd, buf, nbytes, flags, addr, addrlen);
 }
 
-static ssize_t ipat_qn_read(int fd, void *buf, size_t nbytes) {
-    if (!IPATQnIsSocketFd(fd)) return (ssize_t)syscall(SYS_read, fd, buf, nbytes);
-    return IPATQnRecvHook(fd, buf, nbytes, 0, NULL, NULL);
-}
-
-static ssize_t ipat_qn_write(int fd, const void *buf, size_t nbytes) {
-    if (!IPATQnIsSocketFd(fd)) return (ssize_t)syscall(SYS_write, fd, buf, nbytes);
-    return IPATQnSendHook(fd, buf, nbytes, 0, NULL, 0);
-}
-
 /// 不少网络库（尤其引擎自带的那套、以及走了 sendmsg 的 CFNetwork/libnetwork）
 /// 走的是 sendmsg / recvmsg / writev / readv，不是 send/recv，
 /// 只插 send/recv 就会「参数调了但完全没感觉」。这几个入口一并补上。
@@ -528,38 +515,6 @@ static ssize_t ipat_qn_recvmsg(int fd, struct msghdr *msg, int flags) {
     return got;
 }
 
-static ssize_t ipat_qn_writev(int fd, const struct iovec *iov, int iovcnt) {
-    if (!iov || iovcnt <= 0) return IPATQnRawWriteV(fd, iov, iovcnt);
-    BOOL isSocket = IPATQnIsSocketFd(fd);
-    IPATQnNoteCall(isSocket);
-    if (!isSocket) return IPATQnRawWriteV(fd, iov, iovcnt);
-
-    size_t total = 0;
-    for (int i = 0; i < iovcnt; i++) total += iov[i].iov_len;
-    void *buf = total > 0 ? malloc(total) : NULL;
-    if (!buf) return IPATQnRawWriteV(fd, iov, iovcnt);
-    size_t off = 0;
-    for (int i = 0; i < iovcnt; i++) {
-        if (iov[i].iov_len > 0 && iov[i].iov_base) {
-            memcpy((char *)buf + off, iov[i].iov_base, iov[i].iov_len);
-            off += iov[i].iov_len;
-        }
-    }
-    ssize_t sent = IPATQnSendHook(fd, buf, total, 0, NULL, 0);
-    free(buf);
-    return sent;
-}
-
-static ssize_t ipat_qn_readv(int fd, const struct iovec *iov, int iovcnt) {
-    if (!iov || iovcnt != 1 || !iov[0].iov_base || !iov[0].iov_len) {
-        return IPATQnRawReadV(fd, iov, iovcnt);
-    }
-    BOOL isSocket = IPATQnIsSocketFd(fd);
-    IPATQnNoteCall(isSocket);
-    if (!isSocket) return IPATQnRawReadV(fd, iov, iovcnt);
-    return IPATQnRecvHook(fd, iov[0].iov_base, iov[0].iov_len, 0, NULL, NULL);
-}
-
 static int ipat_qn_close(int fd) {
     // fd 会被复用，不清理的话下一个文件可能顶着「socket」的旧结论走限速
     if (fd >= 0 && fd < IPAT_QN_FD_MAX) {
@@ -590,10 +545,6 @@ IPAT_QN_INTERPOSE(ipat_qn_sendmsg, sendmsg)
 IPAT_QN_INTERPOSE(ipat_qn_recv, recv)
 IPAT_QN_INTERPOSE(ipat_qn_recvfrom, recvfrom)
 IPAT_QN_INTERPOSE(ipat_qn_recvmsg, recvmsg)
-IPAT_QN_INTERPOSE(ipat_qn_read, read)
-IPAT_QN_INTERPOSE(ipat_qn_write, write)
-IPAT_QN_INTERPOSE(ipat_qn_readv, readv)
-IPAT_QN_INTERPOSE(ipat_qn_writev, writev)
 IPAT_QN_INTERPOSE(ipat_qn_close, close)
 
 /// 数一下本 dylib 里 __interpose 段有几个条目（0 = 段没了，注入的多半是旧包）。
@@ -649,10 +600,6 @@ static const IPATQnSweepTarget kIPATQnSweepTargets[] = {
     { "recv",     (const void *)&ipat_qn_recv },
     { "recvfrom", (const void *)&ipat_qn_recvfrom },
     { "recvmsg",  (const void *)&ipat_qn_recvmsg },
-    { "read",     (const void *)&ipat_qn_read },
-    { "write",    (const void *)&ipat_qn_write },
-    { "readv",    (const void *)&ipat_qn_readv },
-    { "writev",   (const void *)&ipat_qn_writev },
     { "close",    (const void *)&ipat_qn_close },
     // 系统库内部还有一票「不可取消」版本（libdispatch / CFNetwork 会走），
     // 名字对不上就 dlsym 不到，循环里会自动跳过，不影响别的符号
@@ -662,8 +609,6 @@ static const IPATQnSweepTarget kIPATQnSweepTargets[] = {
     { "recv$NOCANCEL",     (const void *)&ipat_qn_recv },
     { "recvfrom$NOCANCEL", (const void *)&ipat_qn_recvfrom },
     { "recvmsg$NOCANCEL",  (const void *)&ipat_qn_recvmsg },
-    { "read$NOCANCEL",     (const void *)&ipat_qn_read },
-    { "write$NOCANCEL",    (const void *)&ipat_qn_write },
 };
 #define IPAT_QN_SWEEP_TARGET_COUNT (sizeof(kIPATQnSweepTargets) / sizeof(kIPATQnSweepTargets[0]))
 
