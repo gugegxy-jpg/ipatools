@@ -286,6 +286,10 @@ class IpatoolGui:
         self.root.rowconfigure(2, weight=1)
 
         self.q: "queue.Queue[tuple[str, object]]" = queue.Queue()
+        # WndProc 回调里绝不能碰 Tk：Tcl 事件循环此时已释放 GIL，ctypes 回调
+        # 再调 root.after 会触发 Fatal Python error: PyEval_RestoreThread。
+        # 只把拖入的文件丢进这个队列，由主线程的 _poll 取出来更新控件。
+        self._drop_queue: "queue.Queue[tuple[list[str], int, int]]" = queue.Queue()
         self._running_tasks: set[str] = set()   # 正在跑的任务（支持签名 / 安装并发）
         self.install_button = None               # 安装到设备按钮，运行时单独禁用
         self.custom_dylibs: list[str] = []
@@ -304,9 +308,9 @@ class IpatoolGui:
         self._make_vars()
         self._restore_gh_config()
         self._build_inputs()
-        self._setup_file_drop()
         self._build_tabs()
         self._build_bottom()
+        self._setup_file_drop()   # 等所有控件建好再注册，回调里要用 list_dylibs 等
 
         self.root.after(80, self._poll)
         # 开机就读一次设备，之后空闲时定时静默刷新（插上手机不用手点「刷新设备」）
@@ -548,18 +552,34 @@ class IpatoolGui:
         self.msg_io = ttk.Label(box, text="", foreground=DANGER)
         self.msg_io.grid(row=3, column=2, sticky="w")
 
+    def _drop_log(self, msg: str) -> None:
+        """拖放诊断日志：pythonw 没有 stderr，回调出错只能落文件才能查。"""
+        try:
+            path = os.path.join(os.environ.get("TEMP", os.getcwd()), "ipatool-drop.log")
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+        except Exception:
+            pass
+
     def _setup_file_drop(self) -> None:
-        """Windows：让窗口接受资源管理器拖入的 IPA / 解包目录，自动填进「输入」栏。
+        """Windows：让窗口接受资源管理器拖入的 IPA / dylib / 解包目录。
 
         用 shell32.DragAcceptFiles + 子类化 WndProc 捕获 WM_DROPFILES，
-        不依赖 tkinterdnd2 等第三方库。任何异常都静默降级（pythonw 没有 stderr，
-        不能在启动路径上抛异常）；拖放只是便捷功能，不影响手动「打开…」。
+        不依赖 tkinterdnd2 等第三方库。任何一个 Python 异常穿透到 Windows
+        消息循环都会让 pythonw 进程直接消失（连 traceback 都没有），所以
+        回调里的每句话都在 try 里，并且用 _drop_log 落盘便于排查。
         """
         if sys.platform != "win32":
             return
         try:
             import ctypes
             from ctypes import wintypes
+
+            # 关键：Tk 在 __init__ 阶段用的 wrapper HWND 是临时的，第一次
+            # idle/update 时会被重建（实测 0x1b1598 -> 0x918a8）。若此时
+            # 子类化旧句柄，WM_DROPFILES 永远收不到，旧窗口销毁后回调还
+            # 可能被调用导致进程崩溃。先逼 Tk 把窗口建好再取句柄。
+            self.root.update_idletasks()
 
             user32 = ctypes.windll.user32
             shell32 = ctypes.windll.shell32
@@ -585,49 +605,76 @@ class IpatoolGui:
             old_proc = get_ptr(hwnd, GWLP_WNDPROC)
             if not old_proc:
                 return
+            # 重复子类化会形成回调递归（old_proc 就是自己）→ 栈溢出崩溃
+            if old_proc == getattr(self, "_drop_proc_addr", None):
+                return
 
             shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
-            shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT,
+            shell32.DragQueryFileW.argtypes = [ctypes.c_void_p, wintypes.UINT,
                                                wintypes.LPWSTR, wintypes.UINT]
             shell32.DragQueryFileW.restype = wintypes.UINT
-            shell32.DragFinish.argtypes = [wintypes.HANDLE]
-            shell32.DragQueryPoint.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.POINT)]
+            shell32.DragFinish.argtypes = [ctypes.c_void_p]
+            shell32.DragQueryPoint.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.POINT)]
             shell32.DragQueryPoint.restype = wintypes.BOOL
+            user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+            user32.ClientToScreen.restype = wintypes.BOOL
             user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND,
                                                wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
             user32.CallWindowProcW.restype = LRESULT
 
-            self._drop_wndproc_ref = None  # 保住回调引用，防止被 GC 后崩溃
-
-            def wndproc(h, msg, wp, lp):
-                if msg == WM_DROPFILES:
-                    hdrop = wintypes.HANDLE(wp)
-                    # 落点坐标（屏幕坐标），用来判断拖到哪个输入框/列表上
+            def handle_drop(hwnd, wparam):
+                # WPARAM 就是 HDROP；x64 下必须是完整的 64 位，用 c_void_p 接。
+                hdrop = ctypes.c_void_p(wparam)
+                self._drop_log(f"WM_DROPFILES hwnd={hwnd} hdrop={wparam}")
+                try:
                     pt = wintypes.POINT()
-                    shell32.DragQueryPoint(hdrop, ctypes.byref(pt))
+                    if shell32.DragQueryPoint(hdrop, ctypes.byref(pt)):
+                        # DragQueryPoint 返回的是接收窗口的客户区坐标，
+                        # Tk 的 winfo_containing 要屏幕坐标，必须转换。
+                        user32.ClientToScreen(wintypes.HWND(hwnd), ctypes.byref(pt))
                     count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
                     paths = []
-                    for i in range(min(count, 16)):
-                        buf = ctypes.create_unicode_buffer(32768)
-                        n = shell32.DragQueryFileW(hdrop, i, buf, len(buf))
-                        if n:
-                            paths.append(buf.value)
-                    shell32.DragFinish(hdrop)
+                    if count and count < 0xFFFFFFFF:
+                        for i in range(min(count, 16)):
+                            buf = ctypes.create_unicode_buffer(32768)
+                            n = shell32.DragQueryFileW(hdrop, i, buf, len(buf))
+                            if n:
+                                paths.append(buf.value)
+                    self._drop_log(f"drop count={len(paths)} at ({pt.x},{pt.y})")
                     if paths:
-                        # 回调在 Windows 消息线程里，切回 Tk 主线程再改控件
-                        self.root.after(0, lambda p=paths, x=pt.x, y=pt.y:
-                                        self._on_files_dropped(p, x, y))
+                        # 只入队，不调 root.after：回调发生在 Tcl 事件循环
+                        # 内部（GIL 已释放），任何 Tk 调用都会让 pythonw 崩溃。
+                        self._drop_queue.put((paths, pt.x, pt.y))
+                except Exception:
+                    self._drop_log("handle_drop:\n" + traceback.format_exc())
+                finally:
+                    try:
+                        shell32.DragFinish(hdrop)   # 必须释放，否则资源泄漏
+                    except Exception:
+                        pass
+
+            def wndproc(h, msg, wp, lp):
+                # ctypes 回调：异常绝不能穿透到 Windows，否则进程直接崩溃。
+                try:
+                    if msg == WM_DROPFILES:
+                        handle_drop(h, wp)
+                        return 0
+                    return user32.CallWindowProcW(old_proc, h, msg, wp, lp)
+                except Exception:
+                    self._drop_log("wndproc:\n" + traceback.format_exc())
                     return 0
-                return user32.CallWindowProcW(old_proc, h, msg, wp, lp)
 
             proc = WNDPROC(wndproc)
-            self._drop_wndproc_ref = proc
+            self._drop_wndproc_ref = proc      # 保住回调引用，防止被 GC 后崩溃
             self._drop_old_wndproc = old_proc
+            self._drop_proc_addr = ctypes.cast(proc, ctypes.c_void_p).value
             self._drop_hwnd = hwnd
             shell32.DragAcceptFiles(wintypes.HWND(hwnd), True)
             set_ptr(hwnd, GWLP_WNDPROC, proc)
+            self._drop_log("drag-drop installed")
         except Exception:
             # 拖放不可用时保持原样，手动「打开…」仍然可用
+            self._drop_log("setup failed:\n" + traceback.format_exc())
             self._drop_wndproc_ref = None
 
     def _drop_role_at(self, x: int, y: int) -> str:
@@ -1583,6 +1630,15 @@ class IpatoolGui:
     # 任务调度
     # ------------------------------------------------------------------ #
     def _poll(self) -> None:
+        try:
+            # 主线程消费 WndProc 丢进来的拖放结果（回调里不能碰 Tk）
+            while True:
+                paths, x, y = self._drop_queue.get_nowait()
+                self._on_files_dropped(paths, x, y)
+        except queue.Empty:
+            pass
+        except Exception:
+            self._drop_log("_poll drop:\n" + traceback.format_exc())
         try:
             while True:
                 kind, payload = self.q.get_nowait()
