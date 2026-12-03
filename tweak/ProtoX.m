@@ -112,8 +112,10 @@ static BOOL IPATPXIsSocket(int fd) {
 /// 抓一个包进环形缓冲。注意：这里绝不能调 JS / UI，hook 可能在任意线程且频繁调用。
 static void IPATPXRecord(int dir, int fd, const void *buf, size_t n) {
     if (!buf || n == 0) return;
+    // 留 1 字节给下面的 NUL 终止符，避免包长正好 4096 时越界写坏相邻结构体
+    size_t limit = sizeof(gPxCaps[0].data) - 1;
     size_t keep = n < (size_t)gPxMaxBytes ? n : (size_t)gPxMaxBytes;
-    if (keep > sizeof(gPxCaps[0].data)) keep = sizeof(gPxCaps[0].data);
+    if (keep > limit) keep = limit;
 
     pthread_mutex_lock(&gPxCapLock);
     IPATPXCapture *c = &gPxCaps[gPxCapWrite];

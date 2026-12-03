@@ -25,7 +25,9 @@
 //    Enabled(bool)    默认 YES；NO 表示面板上的动作行点了只提示「功能已关闭」
 //    Root(string)     浏览根目录，相对沙盒，默认空 = 沙盒根
 //    ImportDir(string) 导入落地目录，相对沙盒，默认 Documents
-//    ImportLock(bool)  默认 YES：导入完把落地内容锁成只读，挡住游戏热更继续往里写。
+//    ImportLock(bool)  默认 NO：导入完不锁只读。
+                      锁只读会让游戏热更写不进去（csvData 为 nil 这类报错），
+                      确实需要时才在 Info.plist 显式开 YES；且只锁导入的具体文件，不递归整棵目录。
 //                      下次启动自动恢复可写；设 NO 则只替换不设权限
 //
 
@@ -472,10 +474,22 @@ static void IPATFbSetTreeWritable(NSString *path, BOOL writable) {
           [rootIsDir boolValue] ? (writable ? 0755 : 0555) : (writable ? 0644 : 0444));
 }
 
-/// 导入后是否把落地内容锁成只读（Info.plist 的 ImportLock，默认 YES）
+/// 只改一个路径本身的权限，不递归子树。
+/// 递归锁整棵目录会把游戏热更目录一起锁死（csvData=nil 的根因），
+/// 即使显式开 ImportLock 也只锁导入进去的那些具体文件。
+static void IPATFbSetPathWritable(NSString *path, BOOL writable) {
+    NSNumber *isDir = nil;
+    [[NSURL fileURLWithPath:path] getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:NULL];
+    chmod(path.fileSystemRepresentation,
+          [isDir boolValue] ? (writable ? 0755 : 0555) : (writable ? 0644 : 0444));
+}
+
+/// 导入后是否把落地内容锁成只读（Info.plist 的 ImportLock，默认 NO）。
+/// 默认不锁：锁住目录会让游戏热更框架写不进去，配置表加载失败（csvData=nil）。
+/// 只有明确知道导入目录与游戏热更目录不重叠时才显式开 YES。
 static BOOL IPATFbLockAfterImport(void) {
     id value = IPATFbConfig()[@"ImportLock"];
-    return [value respondsToSelector:@selector(boolValue)] ? [value boolValue] : YES;
+    return [value respondsToSelector:@selector(boolValue)] ? [value boolValue] : NO;
 }
 
 /// 上次锁成只读、还没恢复成可写的路径
@@ -2602,32 +2616,44 @@ done:
     });
 }
 
-/// 导入落地之后把内容锁成只读：热更线程没停的话会继续往资源目录写，
-/// 写不进来就不会把我们刚放进去的内容盖回去（相当于给它踩一脚刹车）。
-/// 锁了哪些路径记进 NSUserDefaults，下次启动（或下次覆盖前）恢复成可写
+/// 导入落地之后把「导入进去的那些具体文件」锁成只读（默认关闭，见 IPATFbLockAfterImport）。
+/// 只锁文件本身、不递归目录树：游戏热更框架仍可在同目录写自己的新文件，
+/// 不会再出现把整个热更目录锁死导致配置表（csvData）加载失败的问题。
 - (void)lockImportedPaths:(NSArray<NSString *> *)paths {
     if (paths.count == 0 || !IPATFbLockAfterImport()) return;
-    IPATFbRememberLockedPaths(paths);
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
-        for (NSString *path in paths) IPATFbSetTreeWritable(path, NO);
-        IPATFbLog(@"导入内容已锁成只读，热更写不进来：%@", paths);
-    });
+    NSMutableArray<NSString *> *locked = [NSMutableArray array];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *path in paths) {
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:path isDirectory:&isDir]) continue;
+        // 目录本身绝不锁：锁了目录，游戏就无法在里面创建/替换热更文件
+        if (isDir) continue;
+        IPATFbSetPathWritable(path, NO);
+        [locked addObject:path];
+    }
+    IPATFbRememberLockedPaths(locked);
+    IPATFbLog(@"导入的 %lu 个文件已锁成只读（目录未锁，热更可写）：%@",
+              (unsigned long)locked.count, locked);
 }
 
-/// 把上次导入锁成只读的目录恢复成可写：不恢复的话游戏以后也没法正常更新了
+/// 把上次导入锁成只读的文件恢复成可写：同步执行，不能让游戏热更抢在我们前面读。
 - (void)restoreWritableLocks {
     NSArray<NSString *> *paths = IPATFbLockedPaths();
     if (paths.count == 0) return;
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud removeObjectForKey:IPATFbLockedPathsKey];
     [ud synchronize];
-    IPATFbLog(@"恢复上次锁定的目录为可写：%@", paths);
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
-        NSFileManager *fm = [NSFileManager defaultManager];
-        for (NSString *path in paths) {
-            if ([fm fileExistsAtPath:path]) IPATFbSetTreeWritable(path, YES);
-        }
-    });
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSUInteger restored = 0;
+    for (NSString *path in paths) {
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:path isDirectory:&isDir]) continue;
+        // 兼容旧版：旧版把整个目录递归锁过，这里必须递归恢复，否则子文件还是 0444
+        if (isDir) IPATFbSetTreeWritable(path, YES);
+        else IPATFbSetPathWritable(path, YES);
+        restored++;
+    }
+    IPATFbLog(@"已同步恢复 %lu 个路径的可写权限（含旧版递归锁定的兼容）", (unsigned long)restored);
 }
 
 - (void)finishImport:(NSInteger)copied
