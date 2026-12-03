@@ -2451,13 +2451,19 @@ done:
     uint64_t zipSize = [[fm attributesOfItemAtPath:url.path error:NULL][NSFileSize]
                         unsignedLongLongValue];
     __block uint64_t totalBytes = 0, doneBytes = 0, lastReport = 0;
+    __block NSDate *lastReportAt = nil;
     __block BOOL spaceOut = NO;
     BOOL (^progress)(uint64_t) = ^BOOL(uint64_t added) {
         doneBytes += added;
-        if (doneBytes - lastReport >= 256ULL * 1024 * 1024) {   // 每 256MB 报一次进度
+        // 每 4MB 或每 0.25 秒报一次：256MB 的阈值让几 MB～几百 MB 的热更包
+        // 全程看不到动，直到结束才直接跳到 100%。空间检查也跟着这个节奏走。
+        NSDate *now = [NSDate date];
+        BOOL bySize = (doneBytes - lastReport >= 4ULL * 1024 * 1024);
+        BOOL byTime = lastReportAt == nil ||
+                      [now timeIntervalSinceDate:lastReportAt] >= 0.25;
+        if (bySize || byTime) {
             lastReport = doneBytes;
-            // 顺手看一眼剩余空间：等到写失败再报错，用户看到的只是「进度停在某个数字
-            // 然后什么都没了」，根本分不清是空间不够还是包坏了
+            lastReportAt = now;
             NSDictionary *attr = [fm attributesOfFileSystemForPath:staging error:NULL];
             uint64_t free = [attr[NSFileSystemFreeSize] unsignedLongLongValue];
             if (free > 0 && free < 512ULL * 1024 * 1024) {
@@ -2508,12 +2514,24 @@ done:
         return NO;
     }
     IPATFbLog(@"落地：%ld 个顶层条目 %@ -> %@", (long)topLevel.count, staging, destination);
-    for (NSURL *item in topLevel) {
+    NSUInteger totalItems = topLevel.count;
+    for (NSUInteger idx = 0; idx < totalItems; idx++) {
+        NSURL *item = topLevel[idx];
         NSString *final = IPATFbImportPath(destination, item.lastPathComponent);
         if ([fm fileExistsAtPath:final]) {
             if (overwrote) (*overwrote)++;
             IPATFbLog(@"导入覆盖同名项：%@", final);
         }
+        // 落地每个顶层条目都报一次：整棵目录 rename 可能要十几秒，
+        // 一条也不报就会从「解压 100%」直接跳到完成弹窗
+        NSUInteger doneItems = idx + 1;
+        NSString *itemName = [item.lastPathComponent copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSString *text = [NSString stringWithFormat:@"正在写入 %lu/%lu：%@",
+                              (unsigned long)doneItems, (unsigned long)totalItems, itemName];
+            [self postStatus:text];
+            self.importAlert.message = text;
+        });
         if (!IPATFbReplaceIntoPlace(item.path, final, error)) {
             IPATFbLog(@"落地失败：%@ -> %@（%@）", item.lastPathComponent, final,
                       (error && *error) ? (*error).localizedDescription : @"未知原因");
