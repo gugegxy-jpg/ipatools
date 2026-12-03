@@ -719,8 +719,10 @@ def _package_and_sign(args, root: str, payload: str, app, workdir: str,
             #
             # 先给解包目录留个备份：zsign 失败时会把目录搞坏（文件被挪走/删掉），
             # 回滚后重试，别用「重新解包」——那会把注入的改动全丢掉。
-            backup = os.path.join(workdir, "_root_backup")
-            shutil.rmtree(backup, ignore_errors=True)
+            # 备份必须放在 workdir 外面：IPA 输入时 root == workdir，放在里面
+            # 会被下面的 shutil.rmtree(root) 连备份一起删掉，回滚直接失败。
+            backup_root = tempfile.mkdtemp(prefix="ipatool-sign-backup-")
+            backup = os.path.join(backup_root, "root")
             shutil.copytree(root, backup, dirs_exist_ok=True)
             try:
                 _, sign_seconds = _timed(
@@ -749,8 +751,32 @@ def _package_and_sign(args, root: str, payload: str, app, workdir: str,
                     bundle_id=zsign_bundle_id,
                     log=lambda m: print(m) if args.verbose else None,
                 )
+
             finally:
-                shutil.rmtree(backup, ignore_errors=True)
+                # zsign 偶尔会静默弄丢 app 目录里的文件（signer.py 只备份了
+                # Info.plist，csv / 配置表丢了没人管）。签名返回成功也可能缺文件，
+                # 按文件名清单对比备份，缺的全部补回来再打包。
+                def _rel_files(base):
+                    found = set()
+                    for dp, dns, fns in os.walk(base):
+                        dns[:] = [d for d in dns
+                                  if d not in ("_CodeSignature", ".zsign_cache", "zsign_cache")]
+                        for fn in fns:
+                            found.add(os.path.relpath(os.path.join(dp, fn), base).replace(os.sep, "/"))
+                    return found
+
+                try:
+                    missing = sorted(_rel_files(backup) - _rel_files(root))
+                    for rel in missing:
+                        src = os.path.join(backup, *rel.split("/"))
+                        dst = os.path.join(root, *rel.split("/"))
+                        os.makedirs(os.path.dirname(dst) or root, exist_ok=True)
+                        shutil.copy2(src, dst)
+                    if missing:
+                        print(f"  警告: zsign 弄丢了 {len(missing)} 个文件，已从备份补回：{missing[:5]}")
+                except OSError:
+                    pass
+                shutil.rmtree(backup_root, ignore_errors=True)
             # zsign 目录模式会在工作目录里留下 .zsign_cache（签名缓存），
             # 必须在打包前清掉，不然会混进最终 IPA
             for junk in (".zsign_cache", "zsign_cache"):
