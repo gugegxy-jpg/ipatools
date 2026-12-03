@@ -26,8 +26,8 @@
 //    Root(string)     浏览根目录，相对沙盒，默认空 = 沙盒根
 //    ImportDir(string) 导入落地目录，相对沙盒，默认 Documents
 //    ImportLock(bool)  默认 NO：导入完不锁只读。
-                      锁只读会让游戏热更写不进去（csvData 为 nil 这类报错），
-                      确实需要时才在 Info.plist 显式开 YES；且只锁导入的具体文件，不递归整棵目录。
+//                      锁只读会让游戏热更写不进去（csvData 为 nil 这类报错），
+//                      确实需要时才在 Info.plist 显式开 YES；且只锁导入的具体文件，不递归整棵目录。
 //                      下次启动自动恢复可写；设 NO 则只替换不设权限
 //
 
