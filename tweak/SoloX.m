@@ -207,20 +207,24 @@ typedef double (*SXHIDGetFloatFn)(CFTypeRef, int32_t);
 }
 @end
 
-#pragma mark - 真实渲染帧率（Metal）
+#pragma mark - 真实渲染帧率（Metal + GLES）
 
 // 现有的 FPS 是 CADisplayLink 计屏刷次数：游戏锁 30 帧 / 卡顿时它仍是 60。
-// 真实渲染帧率要数「引擎向 Metal 申请 drawable」的次数——Unity / UE /
-// Godot / Cocos 的 iOS Metal 后端每渲染一帧都走 -[CAMetalLayer nextDrawable]。
+// 真实渲染帧率要数「引擎每帧向图形 API 取帧/提交」的次数：
+//   - Metal 后端：-[CAMetalLayer nextDrawable]（Unity / UE / Godot / Cocos）
+//   - GLES 后端：-[EAGLContext presentRenderbuffer:]（老引擎/老项目）
 // 同一帧里引擎可能取多次 drawable（离屏 pass），用 4ms 去重避免虚高。
 //
-// 只 hook 这一个 Objective-C 方法（method_setImplementation 直接换 IMP），
+// 只 hook 这两个 Objective-C 方法（method_setImplementation 直接换 IMP），
 // 不像 QNet 那样动 libc 函数指针，不会碰文件 IO，也不会误伤游戏资源。
 typedef id (*SXNextDrawableIMP)(id, SEL);
+typedef BOOL (*SXPresentRenderbufferIMP)(id, SEL, NSUInteger);
 
 static SXNextDrawableIMP gSXOrigNextDrawable = NULL;
+static SXPresentRenderbufferIMP gSXOrigPresentRenderbuffer = NULL;
 static int64_t gSXRenderFrames = 0;     // 原子计数，一秒被读取一次
 static int64_t gSXLastDrawableUs = 0;   // 上一次计数的微秒时间戳（去重）
+static int gSXHookMask = 0;             // bit0=Metal nextDrawable, bit1=GLES presentRenderbuffer
 
 static int64_t SXNowUs(void) {
     static mach_timebase_info_data_t tb;
@@ -231,33 +235,58 @@ static int64_t SXNowUs(void) {
     return (int64_t)(t * (uint64_t)tb.numer / (uint64_t)tb.denom / 1000);
 }
 
-static id SXNextDrawableHook(id self, SEL _cmd) {
-    if (gSXOrigNextDrawable) {
-        int64_t now = SXNowUs();
-        int64_t last = __atomic_load_n(&gSXLastDrawableUs, __ATOMIC_RELAXED);
-        // 4ms 内的重复调用视为同一渲染帧（120Hz 下帧间隔 8.3ms，不会漏计）
-        if (now - last >= 4000 &&
-            __atomic_compare_exchange_n(&gSXLastDrawableUs, &last, now, 0,
-                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-            __atomic_fetch_add(&gSXRenderFrames, 1, __ATOMIC_RELAXED);
-        }
-        return gSXOrigNextDrawable(self, _cmd);
+// 一次渲染提交 = 一帧；4ms 内的重复调用视为同一帧（120Hz 帧间隔 8.3ms，不会漏计）
+static void SXCountRenderFrame(void) {
+    int64_t now = SXNowUs();
+    int64_t last = __atomic_load_n(&gSXLastDrawableUs, __ATOMIC_RELAXED);
+    if (now - last >= 4000 &&
+        __atomic_compare_exchange_n(&gSXLastDrawableUs, &last, now, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        __atomic_fetch_add(&gSXRenderFrames, 1, __ATOMIC_RELAXED);
     }
-    return nil;
+}
+
+static id SXNextDrawableHook(id self, SEL _cmd) {
+    SXCountRenderFrame();
+    return gSXOrigNextDrawable ? gSXOrigNextDrawable(self, _cmd) : nil;
+}
+
+static BOOL SXPresentRenderbufferHook(id self, SEL _cmd, NSUInteger target) {
+    SXCountRenderFrame();
+    return gSXOrigPresentRenderbuffer ? gSXOrigPresentRenderbuffer(self, _cmd, target) : YES;
 }
 
 static BOOL IPATSoloXInstallRenderHook(void) {
     static dispatch_once_t once;
     static BOOL installed = NO;
     dispatch_once(&once, ^{
-        Class cls = [CAMetalLayer class];
-        Method m = cls ? class_getInstanceMethod(cls, @selector(nextDrawable)) : NULL;
-        if (!m) return;
-        IMP orig = method_getImplementation(m);
-        if (!orig || orig == (IMP)SXNextDrawableHook) return;
-        gSXOrigNextDrawable = (SXNextDrawableIMP)orig;
-        method_setImplementation(m, (IMP)SXNextDrawableHook);
-        installed = YES;
+        // Metal：CAMetalLayer 是公开类，QuartzCore 已在 build.sh 链接
+        Class metalLayer = [CAMetalLayer class];
+        Method m = metalLayer ? class_getInstanceMethod(metalLayer, @selector(nextDrawable)) : NULL;
+        if (m) {
+            IMP orig = method_getImplementation(m);
+            if (orig && orig != (IMP)SXNextDrawableHook) {
+                gSXOrigNextDrawable = (SXNextDrawableIMP)orig;
+                method_setImplementation(m, (IMP)SXNextDrawableHook);
+                gSXHookMask |= 1;
+            }
+        }
+        // GLES：EAGLContext 只在游戏真用 GLES 时才被加载，先 dlopen 触发再取类；
+        // 句柄故意不 dlclose，让类和方法实现在整个 App 生命周期内保持有效。
+        dlopen("/System/Library/Frameworks/OpenGLES.framework/OpenGLES", RTLD_LAZY);
+        Class eagl = NSClassFromString(@"EAGLContext");
+        SEL presentSel = NSSelectorFromString(@"presentRenderbuffer:");
+        Method pm = eagl ? class_getInstanceMethod(eagl, presentSel) : NULL;
+        if (pm) {
+            IMP orig = method_getImplementation(pm);
+            if (orig && orig != (IMP)SXPresentRenderbufferHook) {
+                gSXOrigPresentRenderbuffer = (SXPresentRenderbufferIMP)orig;
+                method_setImplementation(pm, (IMP)SXPresentRenderbufferHook);
+                gSXHookMask |= 2;
+            }
+        }
+        installed = (gSXHookMask != 0);
+        NSLog(@"[SOLOX_RENDER_HOOK] mask=%d (1=Metal 2=GLES)", gSXHookMask);
     });
     return installed;
 }
@@ -345,9 +374,9 @@ static BOOL IPATSoloXInstallRenderHook(void) {
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tickFPS:)];
     [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 
-    // 真实渲染帧率：hook Metal 的 CAMetalLayer nextDrawable（每渲染一帧调用一次）
+    // 真实渲染帧率：hook Metal / GLES 的提交点（每渲染一帧调用一次）
     BOOL hookOK = IPATSoloXInstallRenderHook();
-    NSLog(@"[SOLOX_RENDER_HOOK] %@", hookOK ? @"installed" : @"not available (non-Metal game?)");
+    NSLog(@"[SOLOX_RENDER_HOOK] %@ mask=%d", hookOK ? @"installed" : @"none", gSXHookMask);
 
     // 其它指标 1s 一刷
     _timer = [NSTimer scheduledTimerWithTimeInterval:1.0
@@ -635,9 +664,11 @@ static BOOL IPATSoloXInstallRenderHook(void) {
         @"body{background:#0d1117;color:#e6edf3;font-family:-apple-system,Segoe UI,sans-serif;margin:0;padding:16px}"
         @"h1{font-size:18px;margin:0 0 4px}#charts{margin-top:8px}"
         @"</style></head><body><h1>SoloX 性能报告</h1>"
-        @"<p style=\"color:#8b949e;font-size:13px\">样本数：%lu · 生成时间：%@</p>"
+        @"<p style=\"color:#8b949e;font-size:13px\">样本数：%lu · 生成时间：%@ · 渲染hook：%@</p>"
         @"<div id=\"charts\"></div>",
-        (unsigned long)_samples.count, dispStr];
+        (unsigned long)_samples.count, dispStr,
+        (gSXHookMask & 1) && (gSXHookMask & 2) ? @"Metal+GLES" :
+        (gSXHookMask & 1) ? @"Metal" : (gSXHookMask & 2) ? @"GLES" : @"无"];
 
     NSMutableString *html = [NSMutableString string];
     [html appendString:head];
@@ -699,7 +730,7 @@ static BOOL IPATSoloXInstallRenderHook(void) {
     _fpsValue = (double)_frameCount;
     _frameCount = 0;
 
-    // 真实渲染帧率：上一秒里引擎向 Metal 申请 drawable 的次数
+    // 真实渲染帧率：上一秒里引擎向 Metal/GLES 提交帧的次数
     int64_t renderFrames = __atomic_exchange_n(&gSXRenderFrames, 0, __ATOMIC_RELAXED);
     _renderFpsValue = (double)renderFrames;
 
@@ -716,11 +747,15 @@ static BOOL IPATSoloXInstallRenderHook(void) {
     if (_showMEM)  _mem.text  = [NSString stringWithFormat:@"MEM %.0fMB", mem];
     if (_showNET)  _net.text  = [NSString stringWithFormat:@"NET %@", [self fmtBytes:net]];
     if (_showFPS)  _fps.text  = [NSString stringWithFormat:@"FPS %.0f", _fpsValue];
-    // 游戏帧：hook 没装好 / 游戏还没开始渲染时显示 "--"，别误导成 0 帧
+    // 游戏帧：区分「hook 没装上(--)」「已装但游戏没走这些路径(0)」「正常帧率」
     if (_showFPS) {
-        _rfps.text = _renderFpsValue > 0
-            ? [NSString stringWithFormat:@"GFPS %.0f", _renderFpsValue]
-            : @"GFPS --";
+        if (_renderFpsValue > 0) {
+            _rfps.text = [NSString stringWithFormat:@"GFPS %.0f", _renderFpsValue];
+        } else if (gSXHookMask != 0) {
+            _rfps.text = @"GFPS 0";   // hook 生效，但游戏尚未开始渲染或走别的渲染路径
+        } else {
+            _rfps.text = @"GFPS --";  // Metal/GLES 两个 hook 都没装上
+        }
     }
     if (_showBAT)  _bat.text  = [NSString stringWithFormat:@"BAT %.0f%%", bat];
     if (_showTEMP) {
