@@ -900,6 +900,15 @@ class IpatoolGui:
         bar_y = ttk.Scrollbar(detail_box, orient="vertical", command=self.info_detail.yview)
         bar_y.grid(row=0, column=1, sticky="ns", padx=(2, 0))
         self.info_detail.configure(yscrollcommand=self._fade_scrollbar(bar_y))
+
+        # 清除已注入的 dylib：对着「输入」栏那个包操作，清完自动重新打包签名
+        clean_bar = ttk.Frame(detail_box, style="Card.TFrame")
+        clean_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        ttk.Button(clean_bar, text="清除包内 dylib…", command=self._clean_dylib).pack(side="left")
+        ttk.Label(
+            clean_bar, style="Muted.TLabel", justify="left",
+            text="对着「输入」栏的包；默认只清本工具内置的，可选清全部。",
+        ).pack(side="left", padx=(8, 0))
         return outer
 
     def _make_scroll(self, parent) -> tuple[ttk.Frame, ttk.Frame]:
@@ -1046,7 +1055,6 @@ class IpatoolGui:
             ("移除所选", self._remove_dylib),
             ("清空", self._clear_dylib),
             ("核对产物", self._list_injected),
-            ("清除包内 dylib…", self._clean_dylib),
         )):
             r, c = divmod(index, 2)
             ttk.Button(btns, text=label, command=command).grid(
