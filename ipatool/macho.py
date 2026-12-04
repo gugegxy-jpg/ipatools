@@ -299,6 +299,68 @@ def read_dylibs(path: str) -> list[str]:
     return read_dylibs_bytes(data)
 
 
+def remove_dylibs(path: str, predicate, dry_run: bool = False) -> tuple[bool, list[str]]:
+    """
+    删除可执行文件里匹配的 dylib load command。
+
+    predicate(dylib_path) -> bool：返回 True 的会被移除。
+
+    做法：把要保留的 load command 往前挪、紧凑排列，缩小 sizeofcmds。
+    load command 里的偏移都是「相对命令自身」或指向切片外的文件偏移，
+    往前挪不影响它们；腾出来的空间留在 load commands 末尾，跟 add_dylib
+    用的头部空隙是同一块，fat binary 的每个 slice 独立处理、互不影响。
+    """
+    with open(path, "rb") as f:
+        data = bytearray(f.read())
+
+    slices = slices_of(bytes(data))
+    logs: list[str] = []
+    patches: list[tuple[int, bytes, int, int]] = []  # (cmds_start, new_cmds, new_ncmds, new_sizeofcmds)
+
+    for sl in slices:
+        cmds_start = sl.offset + sl.header_size
+        kept = bytearray()
+        removed: list[str] = []
+        for pos, cmd, cmdsize in _iter_commands(bytes(data), sl.offset, sl.header_size,
+                                                sl.ncmds, sl.endian, sl.is64):
+            name = None
+            if cmd in DYLIB_CMDS and cmdsize >= 24:
+                name_off = struct.unpack_from(sl.endian + "I", data, pos + 8)[0]
+                if 0 < name_off < cmdsize:
+                    name = _read_cstr(bytes(data), pos + name_off, pos + cmdsize)
+            if name is not None and predicate(name):
+                removed.append(name)
+                continue
+            kept += data[pos:pos + cmdsize]
+
+        if not removed:
+            continue
+        new_ncmds = sl.ncmds - len(removed)
+        if new_ncmds < 0:
+            raise MachOError(f"{os.path.basename(path)} [{sl.arch}] 移除数量异常，已中止")
+        for name in removed:
+            logs.append(f"{os.path.basename(path)} [{sl.arch}]: 移除 {name}")
+        patches.append((cmds_start, bytes(kept), new_ncmds, len(kept)))
+
+    if not patches:
+        return False, logs
+    if dry_run:
+        return True, logs
+
+    for cmds_start, kept, new_ncmds, new_size in patches:
+        sl = next(s for s in slices if s.offset + s.header_size == cmds_start)
+        # 先把保留的命令写回，再把尾部多出来的旧字节清零（保持文件大小不变）
+        data[cmds_start:cmds_start + len(kept)] = kept
+        old_end = cmds_start + sl.sizeofcmds
+        data[cmds_start + len(kept):old_end] = b"\x00" * (old_end - cmds_start - len(kept))
+        struct.pack_into(sl.endian + "I", data, sl.offset + 16, new_ncmds)
+        struct.pack_into(sl.endian + "I", data, sl.offset + 20, new_size)
+
+    with open(path, "wb") as f:
+        f.write(bytes(data))
+    return True, logs
+
+
 def add_dylib(path: str, dylib_path: str, dry_run: bool = False) -> tuple[bool, list[str]]:
     """
     给可执行文件追加一条 LC_LOAD_DYLIB。

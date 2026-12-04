@@ -153,6 +153,20 @@ def _build_parser() -> argparse.ArgumentParser:
     pm.add_argument("--no-localized", action="store_true", help="不同步修改 InfoPlist.strings 里的本地化名称")
     _add_output_args(pm)
 
+    pk = sub.add_parser(
+        "clean-dylib",
+        help="清除 IPA 内的 dylib（移除 LC_LOAD_DYLIB + Frameworks/ 里的文件 + IPATool 配置）",
+        description="清除已注入的 dylib 并重新签名；默认只清本工具内置的那几个，"
+                    "--all 会清掉所有 @executable_path/ 依赖（含你自己注入的第三方库）",
+    )
+    pk.add_argument("input", help="IPA 文件路径，或已解包且含 Payload 的目录")
+    pk.add_argument("--dylib", action="append", metavar="NAME",
+                    help="只清指定的 dylib 文件名，可重复指定（如 --dylib QNet.dylib）")
+    pk.add_argument("--all", action="store_true",
+                    help="清除所有 @executable_path/ 依赖，不只是本工具注入的")
+    pk.add_argument("--list", action="store_true", help="只列出已注入的 dylib，不改动任何文件")
+    _add_output_args(pk)
+
     pj = sub.add_parser(
         "inject",
         help="注入 dylib（内置 --files 文件导入导出、--qnet 弱网测试、--plugins 运行时插件加载、--solox 性能悬浮窗）",
@@ -653,7 +667,10 @@ def _output_path(args, workdir: str) -> str:
         return os.path.abspath(args.output)
     src = os.path.abspath(args.input)
     stem = os.path.splitext(os.path.basename(os.path.normpath(src)))[0]
-    suffix = {"inject": "-injected.ipa", "sign": "-signed.ipa"}.get(args.cmd, "-modified.ipa")
+    suffix = {
+        "inject": "-injected.ipa", "sign": "-signed.ipa",
+        "clean-dylib": "-cleaned.ipa",
+    }.get(args.cmd, "-modified.ipa")
     # 默认跟输入包放在同一个目录（不是「敲命令时所在的目录」），省得满世界找产物
     return os.path.join(os.path.dirname(src), f"{stem}{suffix}")
 
@@ -975,6 +992,44 @@ def cmd_modify(args) -> int:
         _cleanup_workdir(workdir, started)
 
 
+def cmd_clean_dylib(args) -> int:
+    if args.in_place and args.output:
+        print("错误：--in-place 与 -o/--output 不能同时使用", file=sys.stderr)
+        return 2
+    _zip_level(args)
+
+    workdir = tempfile.mkdtemp(prefix="ipatool-")
+    try:
+        root, payload, _bundles, app = _open_package(args.input, workdir)
+        print(f"App       : {app.rel}")
+
+        if args.list:
+            deps = inject_mod.list_injected(app)
+            if not deps:
+                print("主可执行文件里没有 @executable_path 依赖（没注入 dylib）")
+                return 0
+            print(f"已注入 ({len(deps)}):")
+            for d in deps:
+                print(f"  - {d}")
+            return 0
+
+        before = inject_mod.list_injected(app)
+        if not before:
+            print("没有可清除的 dylib，原样重新打包")
+        logs = inject_mod.remove_dylibs(
+            app, names=args.dylib, all_dylibs=args.all, dry_run=False)
+        for line in logs:
+            print(line)
+        after = inject_mod.list_injected(app)
+        print(f"清除前 {len(before)} 个 / 清除后 {len(after)} 个")
+        return _package_and_sign(args, root, payload, app, workdir)
+    except (inject_mod.InjectError, OSError, ValueError) as e:
+        print(f"失败: {e}", file=sys.stderr)
+        return 1
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def cmd_inject(args) -> int:
     if args.in_place and args.output:
         print("错误：--in-place 与 -o/--output 不能同时使用", file=sys.stderr)
@@ -1253,6 +1308,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_install(args)
     if args.cmd == "inject":
         return cmd_inject(args)
+    if args.cmd == "clean-dylib":
+        return cmd_clean_dylib(args)
     if args.cmd == "signdylib":
         return cmd_signdylib(args)
     if args.cmd == "sign":

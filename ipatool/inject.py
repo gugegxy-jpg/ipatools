@@ -455,3 +455,87 @@ def list_injected(app: Bundle) -> list[str]:
     except (macho.MachOError, OSError) as e:
         raise InjectError(f"解析 {os.path.basename(executable)} 失败: {e}") from e
     return [d for d in deps if d.startswith("@executable_path/")]
+
+
+# 注入器写进 Info.plist 的配置键：清 dylib 时一并删掉，免得留一堆没用的设置
+INJECTED_INFO_KEYS = (
+    "IPAToolControl", "IPAToolFiles", "IPAToolQNet", "IPAToolPlugins",
+    "IPAToolSoloX", "IPAToolProtoX",
+    # 面板说 App 的 Documents 可在「文件」App 里可见，也是 --files 注入时开的
+    "UIFileSharingEnabled", "LSSupportsOpeningDocumentsInPlace",
+)
+
+
+def remove_dylibs(app: Bundle, names: list[str] | None = None,
+                  all_dylibs: bool = False, dry_run: bool = False) -> list[str]:
+    """清除 IPA 里的 dylib。
+
+    names: 只清这些名字（可带 .dylib、也可带 @executable_path/Frameworks/ 前缀）；
+    all_dylibs: 清空所有 @executable_path/ 依赖（包括用户自己注入的第三方库）。
+    两者都不给时只清本工具认识的那些 dylib（见 TWEAKS），最保守。
+    """
+    executable = find_main_executable(app)
+    frameworks = os.path.join(app.path, "Frameworks")
+
+    # 解析现有的 @executable_path 依赖，建立「文件名 -> 加载路径」映射
+    try:
+        deps = [d for d in macho.read_dylibs(executable) if d.startswith("@executable_path/")]
+    except (macho.MachOError, OSError) as e:
+        raise InjectError(f"解析 {os.path.basename(executable)} 失败: {e}") from e
+
+    known_names = {v[0] for v in TWEAKS.values()}
+    if names:
+        wanted = set()
+        for n in names:
+            base = os.path.basename(n)
+            if base:
+                wanted.add(base if base.endswith(".dylib") else base + ".dylib")
+        targets = [d for d in deps if os.path.basename(d) in wanted]
+    elif all_dylibs:
+        targets = list(deps)
+    else:
+        targets = [d for d in deps if os.path.basename(d) in known_names]
+
+    logs: list[str] = []
+    if not targets:
+        logs.append("没有找到可清除的 dylib（主可执行文件里没有匹配的 @executable_path 依赖）")
+        return logs
+
+    target_names = {os.path.basename(d) for d in targets}
+
+    def should_remove(name: str) -> bool:
+        return name in targets
+
+    try:
+        changed, lines = macho.remove_dylibs(executable, should_remove, dry_run=dry_run)
+    except macho.MachOError as e:
+        raise InjectError(str(e)) from e
+    logs.extend(lines)
+
+    # 删除 Frameworks/ 下的实体文件
+    for name in sorted(target_names):
+        path = os.path.join(frameworks, name)
+        if not os.path.isfile(path):
+            continue
+        if dry_run:
+            logs.append(f"将删除 {os.path.relpath(path, os.path.dirname(app.path))}")
+        else:
+            os.remove(path)
+            logs.append(f"已删除 {os.path.relpath(path, os.path.dirname(app.path))}")
+
+    # 清掉注入器写的 Info.plist 键（只在本工具内置 dylib 被清时才动）
+    if not dry_run and target_names & known_names:
+        try:
+            data = plistutil.load_plist(app.plist_path)
+            removed_keys = [k for k in INJECTED_INFO_KEYS if k in data]
+            for k in removed_keys:
+                del data[k]
+            if removed_keys:
+                plistutil.dump_plist(app.plist_path, data)
+                logs.append("已从 Info.plist 清除配置键：" + ", ".join(removed_keys))
+        except (OSError, ValueError) as e:
+            logs.append(f"警告: 清理 Info.plist 配置失败: {e}")
+
+    if not changed:
+        logs.append("警告: 加载命令没有变化（dylib 文件可能已被删除，但 Mach-O 里仍有残留依赖）")
+    return logs

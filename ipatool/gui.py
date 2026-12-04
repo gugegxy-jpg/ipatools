@@ -1046,6 +1046,7 @@ class IpatoolGui:
             ("移除所选", self._remove_dylib),
             ("清空", self._clear_dylib),
             ("核对产物", self._list_injected),
+            ("清除包内 dylib…", self._clean_dylib),
         )):
             r, c = divmod(index, 2)
             ttk.Button(btns, text=label, command=command).grid(
@@ -1663,7 +1664,7 @@ class IpatoolGui:
             self._append(traceback.format_exc(), "err")
         self.root.after(80, self._poll)
 
-    _SIGN_GROUP = frozenset({"sign", "modify", "inject", "inject-list"})
+    _SIGN_GROUP = frozenset({"sign", "modify", "inject", "inject-list", "clean-dylib"})
 
     def _start(self, argv: list[str], task: str, quiet: bool = False) -> None:
         """quiet=True 用于自动刷新：不提示、也不把命令行回显到日志里。
@@ -1677,7 +1678,7 @@ class IpatoolGui:
                 messagebox.showinfo("请稍候", f"「{task}」任务正在进行，请等它结束。")
             return
         self._running_tasks.add(task)
-        if task in ("inject", "modify", "sign"):
+        if task in ("inject", "modify", "sign", "clean-dylib"):
             # 记下这次是哪类任务：「输出」留空时默认文件名靠它判断
             # （inject → -injected.ipa，sign → -signed.ipa）
             self._last_cmd = task
@@ -1726,7 +1727,7 @@ class IpatoolGui:
     def _finish(self, task: str, code: int) -> None:
         self._running_tasks.discard(task)
         self._apply_busy_state()
-        if task in ("inject", "modify", "sign", "install"):
+        if task in ("inject", "modify", "sign", "clean-dylib", "install"):
             self._refresh_devices_silent()   # 跑完顺手静默刷新（可能刚插上手机）
         if code == 0:
             self._set_status("完成")
@@ -1736,7 +1737,7 @@ class IpatoolGui:
             if task == "install":
                 messagebox.showinfo("完成", "安装完成。")
                 return
-            if task in ("inject", "modify", "sign"):
+            if task in ("inject", "modify", "sign", "clean-dylib"):
                 # 产物刚生成：把「本次产物」的路径自动填进「安装到设备」的「安装包」栏，
                 # 顺手刷新摘要，签完名下一秒就能直接点「安装到设备」，不用手动选包。
                 # 注意这里不能用 _install_target()：它优先返回「安装包」栏里的旧值，
@@ -2056,7 +2057,10 @@ class IpatoolGui:
         src = os.path.abspath(src)
         stem = os.path.splitext(os.path.basename(os.path.normpath(src)))[0]
         cmd = cmd or self._last_cmd or ""
-        suffix = {"inject": "-injected.ipa", "sign": "-signed.ipa"}.get(cmd, "-modified.ipa")
+        suffix = {
+            "inject": "-injected.ipa", "sign": "-signed.ipa",
+            "clean-dylib": "-cleaned.ipa",
+        }.get(cmd, "-modified.ipa")
         return os.path.join(os.path.dirname(src), f"{stem}{suffix}")
 
     def _produced_path(self, task: str) -> str:
@@ -2165,6 +2169,31 @@ class IpatoolGui:
             return
         self._append(f"[核对] {src}\n")
         self._start(["inject", src, "--list"], "inject-list")
+
+    def _clean_dylib(self) -> None:
+        """清除「输入」栏那个 IPA 里已注入的 dylib，再重新打包签名。
+
+        默认只清本工具内置的那几个（IPATool/QNet/SoloX/ProtoX…），
+        选「全部」才连用户自己注入的第三方库一起清。
+        """
+        src = self.v_input.get().strip()
+        if not src:
+            messagebox.showwarning("缺少输入", "请先选择 IPA 文件或已解包目录。")
+            return
+        answer = messagebox.askyesnocancel(
+            "清除包内 dylib",
+            "清除「输入」栏那个 IPA 里已注入的 dylib？\n\n"
+            "是   = 清除所有 dylib（含你自己注入的第三方库）\n"
+            "否   = 只清除本工具内置的（IPATool / QNet / SoloX / ProtoX 等）\n"
+            "取消 = 不操作",
+        )
+        if answer is None:
+            return
+        argv = ["clean-dylib", src]
+        if answer:
+            argv.append("--all")
+        argv += self._common_args()
+        self._start(argv, "clean-dylib")
 
     def _run_current(self, dry_run: bool) -> None:
         """
