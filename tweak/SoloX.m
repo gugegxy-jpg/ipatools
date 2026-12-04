@@ -1,7 +1,8 @@
 //
 //  SoloX.m
 //  性能悬浮窗插件（独立 dylib）：注入游戏后，在屏幕顶部漂浮显示
-//  CPU / 内存 / 网络 / FPS / 电量 / 温度；悬浮层 isUserInteractionEnabled = NO，
+//  CPU / 内存 / 网络 / FPS(屏刷) / GFPS(真实游戏渲染帧) / 电量 / 温度；
+//  悬浮层 isUserInteractionEnabled = NO，
 //  点击直接穿透到游戏。开关行（总开关 + 6 个指标子开关）通过
 //  IPATControlRegisterNotification 注册进 ipatool 的游戏内悬浮窗，
 //  面板里切换时由 IPATControlDidChangeNotification 回传。
@@ -18,6 +19,8 @@
 #import <net/if_dl.h>
 #import <dlfcn.h>
 #import <math.h>
+#import <objc/runtime.h>
+#import <QuartzCore/QuartzCore.h>
 
 #pragma mark - 配置键（与悬浮窗写入的 NSUserDefaults 键一致）
 
@@ -38,7 +41,8 @@ static NSString *const kSoloXChartJS =
 @"var specs=[{f:'cpu',l:'CPU 使用率',u:'%',c:'#33ff66'},"
 @"{f:'mem',l:'内存',u:'MB',c:'#4aa3ff'},"
 @"{f:'net',l:'网络吞吐',u:'B/s',c:'#ffcc33'},"
-@"{f:'fps',l:'FPS',u:'',c:'#ff66cc'},"
+@"{f:'fps',l:'FPS (屏刷)',u:'',c:'#ff66cc'},"
+@"{f:'rfps',l:'GFPS (游戏渲染)',u:'',c:'#ffb84d'},"
 @"{f:'bat',l:'电量',u:'%',c:'#66ffcc'},"
 @"{f:'temp',l:'温度',u:'℃',c:'#ff7744'}];"
 @"var host=document.getElementById('charts');"
@@ -202,6 +206,61 @@ typedef double (*SXHIDGetFloatFn)(CFTypeRef, int32_t);
 }
 @end
 
+#pragma mark - 真实渲染帧率（Metal）
+
+// 现有的 FPS 是 CADisplayLink 计屏刷次数：游戏锁 30 帧 / 卡顿时它仍是 60。
+// 真实渲染帧率要数「引擎向 Metal 申请 drawable」的次数——Unity / UE /
+// Godot / Cocos 的 iOS Metal 后端每渲染一帧都走 -[CAMetalLayer nextDrawable]。
+// 同一帧里引擎可能取多次 drawable（离屏 pass），用 4ms 去重避免虚高。
+//
+// 只 hook 这一个 Objective-C 方法（method_setImplementation 直接换 IMP），
+// 不像 QNet 那样动 libc 函数指针，不会碰文件 IO，也不会误伤游戏资源。
+typedef id (*SXNextDrawableIMP)(id, SEL);
+
+static SXNextDrawableIMP gSXOrigNextDrawable = NULL;
+static int64_t gSXRenderFrames = 0;     // 原子计数，一秒被读取一次
+static int64_t gSXLastDrawableUs = 0;   // 上一次计数的微秒时间戳（去重）
+
+static int64_t SXNowUs(void) {
+    static mach_timebase_info_data_t tb;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mach_timebase_info(&tb); });
+    uint64_t t = mach_absolute_time();
+    if (tb.denom == 0) return (int64_t)t / 1000;
+    return (int64_t)(t * (uint64_t)tb.numer / (uint64_t)tb.denom / 1000);
+}
+
+static id SXNextDrawableHook(id self, SEL _cmd) {
+    if (gSXOrigNextDrawable) {
+        int64_t now = SXNowUs();
+        int64_t last = __atomic_load_n(&gSXLastDrawableUs, __ATOMIC_RELAXED);
+        // 4ms 内的重复调用视为同一渲染帧（120Hz 下帧间隔 8.3ms，不会漏计）
+        if (now - last >= 4000 &&
+            __atomic_compare_exchange_n(&gSXLastDrawableUs, &last, now, 0,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            __atomic_fetch_add(&gSXRenderFrames, 1, __ATOMIC_RELAXED);
+        }
+        return gSXOrigNextDrawable(self, _cmd);
+    }
+    return nil;
+}
+
+static BOOL IPATSoloXInstallRenderHook(void) {
+    static dispatch_once_t once;
+    static BOOL installed = NO;
+    dispatch_once(&once, ^{
+        Class cls = [CAMetalLayer class];
+        Method m = cls ? class_getInstanceMethod(cls, @selector(nextDrawable)) : NULL;
+        if (!m) return;
+        IMP orig = method_getImplementation(m);
+        if (!orig || orig == (IMP)SXNextDrawableHook) return;
+        gSXOrigNextDrawable = (SXNextDrawableIMP)orig;
+        method_setImplementation(m, (IMP)SXNextDrawableHook);
+        installed = YES;
+    });
+    return installed;
+}
+
 @interface SoloXMonitor : NSObject
 + (void)loadPlugin;
 - (void)applyVisibility;
@@ -225,10 +284,11 @@ typedef double (*SXHIDGetFloatFn)(CFTypeRef, int32_t);
     // 性能条的 frame 完全由 align() 直接计算（不用 Auto Layout）——
     // 首次显示时窗口几何/安全区晚于约束结算，Auto Layout 会把标签排到底板
     // 可视区外（表现：只有半透底板没有数据，转个屏才好），手动 frame 一步到位
-    UILabel *_cpu, *_mem, *_net, *_fps, *_bat, *_temp;
+    UILabel *_cpu, *_mem, *_net, *_fps, *_rfps, *_bat, *_temp;
     CADisplayLink *_link;
     NSInteger _frameCount;
     double _fpsValue;
+    double _renderFpsValue;   // 真实渲染帧率（Metal drawable 次数/秒）
     NSTimer *_timer;
 
     // 总开关 + 各指标是否显示（默认全开）
@@ -280,9 +340,13 @@ typedef double (*SXHIDGetFloatFn)(CFTypeRef, int32_t);
     [self registerPanel];
     [self observe];
 
-    // FPS：主线程 CADisplayLink 计帧
+    // FPS：主线程 CADisplayLink 计帧（屏刷次数）
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tickFPS:)];
     [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+
+    // 真实渲染帧率：hook Metal 的 CAMetalLayer nextDrawable（每渲染一帧调用一次）
+    BOOL hookOK = IPATSoloXInstallRenderHook();
+    NSLog(@"[SOLOX_RENDER_HOOK] %@", hookOK ? @"installed" : @"not available (non-Metal game?)");
 
     // 其它指标 1s 一刷
     _timer = [NSTimer scheduledTimerWithTimeInterval:1.0
@@ -372,10 +436,13 @@ typedef double (*SXHIDGetFloatFn)(CFTypeRef, int32_t);
     _mem = [self makeLabel:font fg:fg];
     _net = [self makeLabel:font fg:fg];
     _fps = [self makeLabel:font fg:fg];
+    _rfps = [self makeLabel:font fg:[UIColor colorWithRed:1.0 green:0.72 blue:0.30 alpha:1.0]]; // 橙黄，和屏刷 FPS 区分
     _bat = [self makeLabel:font fg:fg];
     _temp = [self makeLabel:font fg:fg];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[_cpu, _mem, _net, _fps, _bat, _temp]];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[
+        _cpu, _mem, _net, _fps, _rfps, _bat, _temp
+    ]];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisHorizontal;
     stack.alignment = UIStackViewAlignmentCenter;
@@ -455,6 +522,7 @@ typedef double (*SXHIDGetFloatFn)(CFTypeRef, int32_t);
     _mem.hidden = !_showMEM;
     _net.hidden = !_showNET;
     _fps.hidden = !_showFPS;
+    _rfps.hidden = !_showFPS;   // 跟着 FPS 开关一起显隐
     _bat.hidden = !_showBAT;
     _temp.hidden = !_showTEMP;
     if (_masterOn) {
@@ -472,7 +540,7 @@ typedef double (*SXHIDGetFloatFn)(CFTypeRef, int32_t);
     NSDictionary *reg = @{
         IPATRegId: IPATFeatureSoloX,
         IPATRegTitle: @"性能悬浮窗",
-        IPATRegDetail: @"顶部显示 CPU/内存/网络/FPS/电量/温度（穿透点击）",
+        IPATRegDetail: @"顶部显示 CPU/内存/网络/FPS(屏刷)/GFPS(游戏帧)/电量/温度（穿透点击）",
         IPATRegMasterKey: IPATKeySoloXEnabled,
         IPATRegEnabled: @(_masterOn),
         IPATRegRows: @[
@@ -534,14 +602,16 @@ typedef double (*SXHIDGetFloatFn)(CFTypeRef, int32_t);
         double mem  = [s[@"mem"]  doubleValue];
         uint64_t net = [s[@"net"] unsignedLongLongValue];
         double fps  = [s[@"fps"]  doubleValue];
+        double rfps = [s[@"rfps"] doubleValue];
         double bat  = [s[@"bat"]  doubleValue];
         double temp = [s[@"temp"] doubleValue];
-        [dataJS appendFormat:@"{t:\"%@\",cpu:%@,mem:%@,net:%llu,fps:%@,bat:%@,temp:%@},",
+        [dataJS appendFormat:@"{t:\"%@\",cpu:%@,mem:%@,net:%llu,fps:%@,rfps:%@,bat:%@,temp:%@},",
             s[@"t"],
             cpu  >= 0 ? @(cpu)  : @"null",
             mem  >= 0 ? @(mem)  : @"null",
             net,
             @(fps),
+            rfps >= 0 ? @(rfps) : @"null",
             bat  >= 0 ? @(bat)  : @"null",
             temp >= 0 ? @(temp) : @"null"];
     }
@@ -624,9 +694,13 @@ typedef double (*SXHIDGetFloatFn)(CFTypeRef, int32_t);
 }
 
 - (void)refreshMetrics {
-    // FPS：用上一秒的帧数
+    // FPS：用上一秒的帧数（屏刷次数）
     _fpsValue = (double)_frameCount;
     _frameCount = 0;
+
+    // 真实渲染帧率：上一秒里引擎向 Metal 申请 drawable 的次数
+    int64_t renderFrames = __atomic_exchange_n(&gSXRenderFrames, 0, __ATOMIC_RELAXED);
+    _renderFpsValue = (double)renderFrames;
 
     float cpu = [self sampleCPU];
     double mem = [self sampleMemory];
@@ -641,6 +715,12 @@ typedef double (*SXHIDGetFloatFn)(CFTypeRef, int32_t);
     if (_showMEM)  _mem.text  = [NSString stringWithFormat:@"MEM %.0fMB", mem];
     if (_showNET)  _net.text  = [NSString stringWithFormat:@"NET %@", [self fmtBytes:net]];
     if (_showFPS)  _fps.text  = [NSString stringWithFormat:@"FPS %.0f", _fpsValue];
+    // 游戏帧：hook 没装好 / 游戏还没开始渲染时显示 "--"，别误导成 0 帧
+    if (_showFPS) {
+        _rfps.text = _renderFpsValue > 0
+            ? [NSString stringWithFormat:@"GFPS %.0f", _renderFpsValue]
+            : @"GFPS --";
+    }
     if (_showBAT)  _bat.text  = [NSString stringWithFormat:@"BAT %.0f%%", bat];
     if (_showTEMP) {
         if (temp >= 0) {
@@ -663,9 +743,10 @@ typedef double (*SXHIDGetFloatFn)(CFTypeRef, int32_t);
         @"t":   [_tsFormatter stringFromDate:[NSDate date]],
         @"cpu": @(cpu),
         @"mem": @(mem),
-        @"net": @(net),
-        @"fps": @(_fpsValue),
-        @"bat": @(bat),
+        @"net":  @(net),
+        @"fps":  @(_fpsValue),
+        @"rfps": @(_renderFpsValue),
+        @"bat":  @(bat),
         @"temp":@(temp),
     }];
     if (_samples.count > 3600) [_samples removeObjectAtIndex:0];
